@@ -1,0 +1,63 @@
+# Evaluation Configuration for Answer Accuracy Metrics
+
+# This configuration controls which accuracy metrics are computed
+# during evaluation of LC-QuAD 2.0 experiments
+
+evaluation:
+  # Enable/disable evaluation
+  enabled: true
+  
+  # Metrics configuration
+  metrics:
+    # Semantic similarity between predicted and ground truth answers
+    # Uses sentence embeddings and cosine similarity
+    # Range: 0-1 (higher is better)
+    semantic_similarity:
+      enabled: true
+      embedding_model: "sentence-transformers/all-MiniLM-L6-v2"
+    
+    # Entity Intersection over Union
+    # Measures overlap of Wikidata entities (Q-numbers)
+    # Range: 0-1 (higher is better)
+    entity_iou:
+      enabled: true
+    
+    # Property Intersection over Union
+    # Measures overlap of Wikidata properties (P-numbers)
+    # Range: 0-1 (higher is better)
+    property_iou:
+      enabled: true
+    
+    # Triple-level Precision, Recall, and F1
+    # Treats each (subject, predicate, object) triple as a unit
+    # Precision: |Correct Triples| / |Predicted Triples|
+    # Recall: |Correct Triples| / |Ground Truth Triples|
+    # F1: Harmonic mean of precision and recall
+    # Range: 0-1 (higher is better)
+    triple_metrics:
+      enabled: true
+    
+    # Graph Edit Distance (optional, computationally expensive)
+    # Measures structural similarity between graphs
+    # Range: 0-1 (higher is better, 1 = identical)
+    graph_edit_distance:
+      enabled: false  # Disabled by default due to computational cost
+      timeout: 10  # seconds
+  
+  # SPARQL execution configuration
+  sparql:
+    endpoint: "https://query.wikidata.org/sparql"
+    timeout: 30  # seconds
+    user_agent: "RoboData/1.0"
+    request_delay: 1.0  # seconds between requests
+  
+  # Output configuration
+  output:
+    # Save detailed evaluation results
+    save_detailed_results: true
+    
+    # Include entity/property lists in output
+    include_entity_lists: false
+    
+    # Include triple lists in output
+    include_triple_lists: false

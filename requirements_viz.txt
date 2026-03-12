@@ -1,0 +1,10 @@
+pydantic>=2.0.0
+requests>=2.31.0
+networkx>=3.0
+rdflib>=6.0.0
+SPARQLWrapper>=2.0.0
+matplotlib
+pyvis
+neo4j>=5.0.0
+numpy
+regex

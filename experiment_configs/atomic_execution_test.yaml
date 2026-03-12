@@ -1,0 +1,42 @@
+
+experiment_id: "atomic_execution_test_run"
+
+orchestrator:
+  type: "multi_stage"
+  # Local Execution Model
+  model: "google/functiongemma-270m-it"
+  enable_metacognition: true
+  
+  # OPTIMIZATION FLAG: Disable redundant tool text injection in prompts and use concise tool definitions
+  include_tools_text: true
+  use_concise_tools: true
+  
+  memory:
+    use_summary_memory: true
+    max_memory_slots: 20
+  
+  max_turns: 5
+
+llm:
+  provider: "openai"  # Kept for compatibility
+  model: "google/gemma-2-2b-it" 
+  
+  # ATOMIC EXECUTION ENABLED
+  use_atomic_execution: true
+  
+  # Hybrid Configuration:
+  # Analysis & Metacognition -> Online (GPT-4o/GPT-5-mini)
+  metacognition_model: "gpt-5-mini"
+  evaluation_model: "gpt-5-mini"
+  
+  # Hierarchical Execution:
+  # Guidance -> Gemma-2B (Local)
+  # Tool Call -> FunctionGemma (Local)
+  preparation_model: "google/gemma-2-2b-it"
+  
+  # Execution Steps -> Local (FunctionGemma)
+  exploration_model: "google/functiongemma-270m-it"
+  update_model: "google/functiongemma-270m-it"
+
+queries:
+  - "Find the director of the movie Inception and list their other movies."

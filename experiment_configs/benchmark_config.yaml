@@ -1,0 +1,23 @@
+# Benchmark Mode Configuration
+benchmark_mode: true
+
+queries:
+  - "Who is the CEO of OpenAI?"
+  - "What is the capital of France?"
+  - "When was the Eiffel Tower built?"
+
+benchmark:
+  pipelines:
+    - "multi_stage"
+    - "pee"
+    - "codeact"
+  models:
+    - "gpt-4o"
+
+orchestrator:
+  model: "gpt-4o"
+  max_turns: 15
+  context_length: 8000
+  memory:
+    use_summary_memory: true
+    max_memory_slots: 50

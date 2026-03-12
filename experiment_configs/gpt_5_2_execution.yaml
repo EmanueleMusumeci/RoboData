@@ -1,0 +1,64 @@
+# GPT-5.2 Full Execution Configuration
+
+# Queries to process
+queries:
+  - "Find the director of the movie Inception and list their other movies."
+  - "What is the capital of France and what is its population?"
+  - "Who is the current president of the United States and what is their political party?"
+  - "Find the highest-grossing movie of 2023 and its director."
+  - "What are the main ingredients in a Margherita pizza?"
+  - "List all countries that border Germany and their populations."
+  - "Who won the Nobel Prize in Physics in 2022 and what was their research about?"
+  - "Find the chemical formula for water and its boiling point."
+  - "List all major cities in California and their approximate populations."
+
+# Orchestrator Configuration
+orchestrator:
+  model: "gpt-5.2"
+  context_length: 12000
+  memory:
+    use_summary_memory: true
+    max_memory_slots: 50
+    
+# LLM Configuration
+llm:
+  provider: "openai"
+  model: "gpt-5.2"  # Main agent model
+  temperature: 0.7
+  max_tokens: 4096
+  
+  # Configurable Planner Modes: none, prompt, dspy
+  planner_mode: "dspy"
+  
+  # Specific models for operations - ALL set to GPT-5.2
+  metacognition_model: "gpt-5.2"
+  evaluation_model: "gpt-5.2"
+  exploration_model: "gpt-5.2"
+  update_model: "gpt-5.2"
+  planner_model: "gpt-5.2"
+  executor_model: "gpt-5.2"
+  
+  # Enable atomic execution
+  use_atomic_execution: true
+  use_dspy_planner: false # Legacy flag (ignored if planner_mode set)
+
+# Neo4j Configuration
+neo4j:
+  uri: "bolt://localhost:7687"
+  username: "neo4j"
+  password: "robodata123"
+  database: "neo4j"
+
+# Wikidata Configuration
+wikidata:
+  timeout: 30
+  max_results: 100
+  default_language: "en"
+
+# Experiment Settings
+experiment:
+  name: "gpt_5_2_execution"
+  max_turns: 10
+  enable_metacognition: false
+  enable_question_decomposition: false
+  retain_existing_data: false

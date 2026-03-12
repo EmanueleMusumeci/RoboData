@@ -1,0 +1,34 @@
+
+experiment_id: "function_gemma_pipeline"
+
+orchestrator:
+  type: "multi_stage"
+  # Local Execution Model
+  # OPTIONS:
+  # 1. "google/gemma-2-2b-it" (Default, Robust): Better general reasoning, recommended for most cases.
+  # 2. "google/functiongemma-270m-it" (Specialized, Fast): Very small, specialized for function calling syntax, but weaker reasoning.
+  model: "google/functiongemma-270m-it"
+  enable_metacognition: true
+  
+  memory:
+    use_summary_memory: true
+    max_memory_slots: 20
+  
+  max_turns: 10
+
+llm:
+  provider: "openai"  # Kept for compatibility
+  model: "google/gemma-2-2b-it"
+  
+  # Hybrid Configuration:
+  # Analysis & Metacognition -> Online (GPT-4o)
+  metacognition_model: "gpt-5-mini"
+  evaluation_model: "gpt-5-mini"
+  
+  # Execution Steps -> Local (FunctionGemma or Gemma 2)
+  # Change these to "google/functiongemma-270m-it" to test the lightweight specialized model
+  exploration_model: "google/functiongemma-270m-it"
+  update_model: "google/functiongemma-270m-it"
+
+queries:
+  - "Find the director of the movie Inception and list their other movies."

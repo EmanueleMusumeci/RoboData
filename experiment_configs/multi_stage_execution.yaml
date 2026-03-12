@@ -1,0 +1,18 @@
+# Multi-Stage Pipeline Configuration
+orchestrator_type: "multi_stage"
+
+queries:
+  - "Who is the CEO of Google?"
+  - "What is the capital of Japan?"
+
+orchestrator:
+  model: "gpt-4o"
+  max_turns: 15
+  memory:
+    use_summary_memory: true
+    max_memory_slots: 50
+
+llm:
+  provider: "openai"
+  model: "gpt-4o"
+  temperature: 0.7

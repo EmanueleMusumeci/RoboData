@@ -1,0 +1,28 @@
+llm:
+  provider: "local"
+  # All models routed to Ollama or local FunctionGemma
+  # Models with ':' use Ollama via http://localhost:11434/v1
+  # Models with 'gemma' use FunctionGemmaAgent (Transformers)
+  
+  exploration_model: "google/functiongemma-270m-it" # Specialized for fast tool use
+  preparation_model: "llama3.1:8b" # DSPy Planning via Ollama
+  
+  # The following were previously GPT-5, now local
+  metacognition_model: "llama3.1:8b" 
+  evaluation_model: "llama3.1:8b"
+  update_model: "llama3.1:8b"
+  use_atomic_execution: true
+  use_dspy_planner: true
+
+orchestrator:
+  type: "multi_stage"
+  use_concise_tools: true
+
+memory:
+  type: "summary"
+  max_slots: 10 # Reduced for local speed
+  context_length: 8000 # Reduced for local speed
+
+output:
+  verbose: true
+  log_level: "INFO"
