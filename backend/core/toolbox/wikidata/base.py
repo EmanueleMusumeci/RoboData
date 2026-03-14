@@ -7,14 +7,115 @@ from .datamodel import WikidataEntity, WikidataProperty, SearchResult, WikidataS
 from .wikidata_api import wikidata_api
 from .utils import order_properties_by_degree
 
+# Common qualifiers map for better readability
+COMMON_QUALIFIERS = {
+    "P580": "start time",
+    "P582": "end time",
+    "P585": "point in time",
+    "P1013": "criterion used",
+    "P459": "determination method",
+    "P248": "stated in",
+    "P813": "retrieved",
+    "P577": "publication date",
+    "P112": "founded by",
+    "P17": "country",
+    "P131": "located in",
+    "P276": "location",
+    "P155": "follows",
+    "P156": "followed by",
+    "P1012": "including",
+    "P1011": "excluding",
+    "P2241": "reason for deprecation",
+    "P4656": "import source",
+}
+
+def _format_qualifiers(stmt) -> str:
+    """Format all qualifiers for a statement into a readable string."""
+    if not stmt.qualifiers:
+        return ""
+    
+    qualifier_parts = []
+    
+    # Process all qualifiers
+    for q_id, q_values in stmt.qualifiers.items():
+        # Get readable label if available
+        q_label = COMMON_QUALIFIERS.get(q_id, q_id)
+        
+        # Process values
+        q_val_strs = []
+        for q_val in q_values:
+            if isinstance(q_val, dict) and "time" in q_val:
+                q_val_strs.append(str(q_val['time']))
+            elif isinstance(q_val, dict) and "amount" in q_val:
+                q_val_strs.append(f"{q_val['amount']} {q_val.get('unit', '')}")
+            else:
+                q_val_strs.append(str(q_val))
+        
+        if q_val_strs:
+            qualifier_parts.append(f"{q_label}: {', '.join(q_val_strs)}")
+            
+    if not qualifier_parts:
+        return ""
+        
+    return f" [{'; '.join(qualifier_parts)}]"
+
+class GetEntityDataTool(Tool):
+    """Tool for getting raw structured data about a Wikidata entity."""
+    
+    def __init__(self):
+        super().__init__(
+            name="get_entity_data",
+            description="Retrieve raw structured data (JSON dictionary) about a Wikidata entity. Best for programmatically processing data."
+        )
+    
+    def get_definition(self) -> ToolDefinition:
+        return ToolDefinition(
+            name=self.name,
+            description=self.description,
+            parameters=[
+                ToolParameter(
+                    name="entity_id",
+                    type="string",
+                    description="Wikidata entity ID (e.g., Q42)"
+                )
+            ],
+            return_type="object",
+            return_description="Raw dictionary containing entity data including labels, descriptions, aliases, and claims."
+        )
+    
+    async def execute(self, **kwargs) -> Dict[str, Any]:
+        """Get raw entity data."""
+        entity_id = kwargs.get("entity_id")
+        if not entity_id:
+            raise ValueError("entity_id is required")
+        
+        try:
+            # We use the internal API wrapper directly to get the raw dict
+            # CodeAct expects the raw structure with 'claims', 'mainsnak', etc.
+            # but wikidata_api.get_entity() processes it and renames 'claims' to 'statements'.
+            # We must access the underlying client to get the raw data.
+            await wikidata_api.wikidata_throttler.throttle()
+            loop = asyncio.get_event_loop()
+            entity = await loop.run_in_executor(None, wikidata_api.client.get, entity_id, True)
+            await wikidata_api.wikidata_throttler.throttle()
+            loop = asyncio.get_event_loop()
+            entity = await loop.run_in_executor(None, wikidata_api.client.get, entity_id, True)
+            return entity.data
+        except Exception as e:
+            return {"error": str(e)}
+
+    def format_result(self, result: Dict[str, Any]) -> str:
+        """Just return the string representation of the dict for inspection."""
+        import json
+        return json.dumps(result, default=str)
+
 class GetEntityInfoTool(Tool):
     """Tool for getting comprehensive information about a Wikidata entity, including properties."""
     
     def __init__(self):
         super().__init__(
             name="get_entity_info",
-            description="Get structured information about a Wikidata entity, including a human-readable label, a natural language description, and main properties (value-like characteristics of this entity) and relationships with neighboring nodes." \
-            "USEFUL FOR: getting a detailed info from an entity in Wikidata and its main properties, relationships, and context within the knowledge graph."
+            description="Retrieve comprehensive details about a specific Wikidata entity, including its label, description, and key-value properties/relationships."
         )
         self.entity_limits = {}
         self.initial_limit = 20
@@ -197,7 +298,28 @@ class GetEntityInfoTool(Tool):
                 prop_desc = prop_info.get('description', 'No description available')
                 # Show first 100 chars of description
                 desc_preview = prop_desc[:100] + ('...' if len(prop_desc) > 100 else '')
-                summary += f"  {i+1}. {prop_name} ({prop_id}): {desc_preview}\n"
+                
+                # Get values for this property
+                prop_statements = statements.get(prop_id, [])
+                values_display = []
+                import asyncio
+                for stmt in prop_statements[:3]:  # Show top 3 values
+                    val = stmt.value
+                    
+                    # Manual sync-like call to helper since format_result is not async
+                    # Use shared helper for full qualifier support
+                    qualifier_str = _format_qualifiers(stmt)
+                    
+                    rank_str = f" ({stmt.rank})" if stmt.rank != "normal" else ""
+                    
+                    val_str = str(val)
+                    values_display.append(f"{val_str}{qualifier_str}{rank_str}")
+                
+                values_str = ", ".join(values_display)
+                if len(prop_statements) > 3:
+                    values_str += ", ..."
+                
+                summary += f"  {i+1}. {prop_name} ({prop_id}): {values_str} | {desc_preview}\n"
         
         return summary.strip()
 
@@ -207,8 +329,7 @@ class GetPropertyInfoTool(Tool):
     def __init__(self):
         super().__init__(
             name="get_property_info",
-            description="Get information about a Wikidata property, including its label, description, datatype, and link to the property page." \
-            "USEFUL FOR: understanding the nature of a property in Wikidata, its type, and how it can be used in queries."
+            description="Retrieve metabolic definition and datatype of a Wikidata property (e.g., P31)."
         )
     
     def get_definition(self) -> ToolDefinition:
@@ -291,8 +412,7 @@ class SearchEntitiesTool(Tool):
     def __init__(self):
         super().__init__(
             name="search_entities",
-            description="Search for Wikidata entities by text query with detailed information about the main results. Optionally, you can get the main properties for each entity." \
-            "USEFUL FOR: finding entities in Wikidata based on a text query, retrieving their main properties. Useful to find a starting point for further exploration of the knowledge graph."
+            description="Search for entities by keyword. Useful for finding initial IDs when starting exploration."
         )
         self.query_limits = {}
         self.initial_limit = 5
@@ -336,6 +456,12 @@ class SearchEntitiesTool(Tool):
             return_type="array",
             return_description="List of search results with IDs, labels, descriptions, and optionally main properties"
         )
+
+    async def _get_qualifier_summary(self, stmt) -> str:
+        """Extract a short summary of qualifiers from a statement (legacy/internal use)."""
+        qualifier_str = _format_qualifiers(stmt)
+        rank_str = f" ({stmt.rank})" if stmt.rank != "normal" else ""
+        return f"{qualifier_str}{rank_str}"
 
     async def _fetch_single_property(self, prop_id: str) -> Tuple[str, Dict[str, str], Optional[str]]:
         """Fetch a single property's details."""
@@ -482,63 +608,18 @@ class SearchEntitiesTool(Tool):
         if not result:
             return "No entities found."
         
-        limit = result[0].get("limit", 5)
+        limit = result[0].get("limit", 2)
         query = result[0].get("query")
-        include_properties = result[0].get("include_properties", False)
-        prop_limit = result[0].get("prop_limit", 5)
-        global_errors = result[0].get("global_errors", [])
-        global_partial_data = result[0].get("global_partial_data", False)
-
-        summary = f"Found {len(result)} entities for '{query}'. Showing top {min(limit, len(result))}:"
         
-        # Add global error information if present
-        if global_errors:
-            summary += f"\n⚠️ WARNING: {len(global_errors)} errors occurred during search."
-            if global_partial_data:
-                summary += " Some data may be incomplete due to API failures."
-            # Include first few errors for context
-            if len(global_errors) <= 3:
-                summary += f" Errors: {'; '.join(global_errors)}"
-            else:
-                summary += f" First 3 errors: {'; '.join(global_errors[:3])}..."
+        # Only show top 2 to keep context concise
+        display_results = result[:2]
+        summary = f"Search for '{query}' found {len(result)} entities. Top {len(display_results)}:\n"
         
-        summary += "\n\n"
-        
-        for i, entity in enumerate(result[:limit]):
-            entity_id = entity.get('id', 'N/A')
-            entity_label = entity.get('label', 'N/A')
-            entity_desc = entity.get('description', 'No description available')
-            entity_errors = entity.get('errors', [])
-            entity_partial_data = entity.get('partial_data', False)
+        for i, entity in enumerate(display_results):
+            summary += f"- {entity.get('label', 'N/A')} ({entity.get('id', 'N/A')}): {entity.get('description', 'N/A')}\n"
             
-            summary += f"{i+1}. {entity_label} ({entity_id})\n"
-            summary += f"   Description: {entity_desc}\n"
-            
-            # Add entity-specific error information if present
-            if entity_errors:
-                summary += f"   ⚠️ Entity errors: {len(entity_errors)} occurred."
-                if entity_partial_data:
-                    summary += " Properties may be incomplete."
-                summary += "\n"
-            
-            # Add properties if included
-            if include_properties:
-                statements = entity.get("statements", {})
-                prop_details = entity.get("property_details", {})
-                
-                if statements:
-                    summary += f"   Top {min(prop_limit, len(statements))} properties:\n"
-                    for j, prop_id in enumerate(list(statements.keys())[:prop_limit]):
-                        prop_info = prop_details.get(prop_id, {'name': prop_id, 'description': 'No description available'})
-                        prop_name = prop_info.get('name', prop_id)
-                        prop_desc = prop_info.get('description', 'No description available')
-                        # Show first 50 chars of description for search results
-                        desc_preview = prop_desc[:50] + ('...' if len(prop_desc) > 50 else '')
-                        summary += f"     {j+1}. {prop_name} ({prop_id}): {desc_preview}\n"
-                else:
-                    summary += f"   No properties found\n"
-            
-            summary += "\n"
+        if len(result) > 2:
+             summary += f"... and {len(result) - 2} more results."
             
         return summary.strip()
 

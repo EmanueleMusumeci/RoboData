@@ -195,6 +195,9 @@ class NeighborsExplorationTool(ExplorationTool):
         entity_id = kwargs.get("entity_id")
         include_properties = kwargs.get("include_properties")
         max_values_per_property = kwargs.get("max_values_per_property", -1)
+        # Normalize None to default to prevent TypeError in comparisons
+        if max_values_per_property is None:
+            max_values_per_property = -1
         order_by_degree = kwargs.get("order_by_degree", False)
         increase_limit = kwargs.get("increase_limit", False)
 
@@ -331,13 +334,36 @@ class NeighborsExplorationTool(ExplorationTool):
             
             prop_name = result.property_names.get(prop_id, prop_id)
             for stmt in result.entity.statements[prop_id]:
+                qualifier_str = ""
+                if stmt.qualifiers:
+                    # Look for date-like qualifiers (P580, P582, etc.)
+                    date_props = {"P580": "start", "P582": "end", "P585": "point in time"}
+                    dates = []
+                    for q_id, q_label in date_props.items():
+                        if q_id in stmt.qualifiers:
+                            q_val = stmt.qualifiers[q_id][0]
+                            # Simple date extraction if it's a dict from API
+                            if isinstance(q_val, dict) and "time" in q_val:
+                                dates.append(f"{q_label}: {q_val['time']}")
+                            else:
+                                dates.append(f"{q_label}: {q_val}")
+                    if dates:
+                        qualifier_str = f" [{', '.join(dates)}]"
+                
+                rank_str = f" ({stmt.rank})" if stmt.rank != "normal" else ""
+
                 if stmt.is_entity_ref and stmt.value in result.neighbors:
                     neighbor_label = result.neighbors[stmt.value].label
                     examples.append(
-                        f"'{entity.label}' -> '{prop_name} ({prop_id})' -> '{neighbor_label} ({stmt.value})'"
+                        f"'{entity.label}' -> '{prop_name} ({prop_id})' -> '{neighbor_label} ({stmt.value})'{qualifier_str}{rank_str}"
                     )
-                    if len(examples) >= limit:
-                        break
+                else:
+                    examples.append(
+                        f"'{entity.label}' -> '{prop_name} ({prop_id})' -> '{stmt.value}'{qualifier_str}{rank_str}"
+                    )
+                
+                if len(examples) >= limit:
+                    break
         
         if examples:
             summary += f" Top {len(examples)} examples (ordered by degree: {order_by_degree}): {'; '.join(examples)}"
@@ -510,6 +536,21 @@ class LocalGraphTool(ExplorationTool):
 
         if not center_entity:
             raise ValueError("center_entity is required")
+
+        # Start of auto-resolution logic
+        # Check if center_entity looks like a valid Q-ID (e.g. Q42, Q12345)
+        import re
+        if not re.match(r'^Q\d+$', center_entity):
+            print(f"🔄 '{center_entity}' does not look like a Q-ID. Searching for entity...")
+            search_results = await wikidata_api.search_entities(center_entity, limit=1)
+            if search_results:
+                found_id = search_results[0].get('id')
+                found_label = search_results[0].get('label')
+                print(f"✅ Resolved '{center_entity}' to {found_id} ({found_label})")
+                center_entity = found_id
+            else:
+                raise ValueError(f"Could not resolve entity '{center_entity}' to a valid Wikidata ID.")
+        # End of auto-resolution logic
 
         # Initialize error tracking
         all_errors = []

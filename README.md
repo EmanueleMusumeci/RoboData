@@ -238,3 +238,161 @@ Otherwise, to run inference with a custom query, use the following command-line 
 | `--no-save` | Skip saving results to files |
 | `--interactive` | Run in interactive mode |
 | `--enable-metacognition` | Enable strategic assessment and meta-observation |
+
+---
+
+## 📊 Answer Accuracy Metrics
+
+RoboData provides comprehensive evaluation metrics for assessing answer quality against ground truth from benchmarks like LC-QuAD 2.0.
+
+### Available Metrics
+
+#### 1. Semantic Similarity
+**What it measures**: Text-based similarity between predicted and ground truth answers.
+
+**Method**: Uses sentence embeddings (sentence-transformers) and cosine similarity.
+
+**Range**: 0-1 (higher is better)
+
+**When to use**: When comparing natural language answers.
+
+**Example**:
+```python
+predicted = "Albert Einstein was a physicist"
+ground_truth = "Einstein was a theoretical physicist"
+# Semantic similarity: ~0.85
+```
+
+#### 2. Entity IoU (Intersection over Union)
+**What it measures**: Overlap of Wikidata entities (Q-numbers) between predicted and ground truth knowledge graphs.
+
+**Formula**: `|Predicted ∩ Ground Truth| / |Predicted ∪ Ground Truth|`
+
+**Range**: 0-1 (higher is better)
+
+**When to use**: Quick check of entity coverage.
+
+**Example**:
+```python
+predicted_entities = {'Q937', 'Q5', 'Q30'}  # Einstein, human, USA
+ground_truth_entities = {'Q937', 'Q5', 'Q183'}  # Einstein, human, Germany
+# Entity IoU: 2/4 = 0.5
+```
+
+#### 3. Property IoU
+**What it measures**: Overlap of Wikidata properties (P-numbers) between predicted and ground truth.
+
+**Formula**: `|Predicted ∩ Ground Truth| / |Predicted ∪ Ground Truth|`
+
+**Range**: 0-1 (higher is better)
+
+**When to use**: Quick check of relationship coverage.
+
+#### 4. Triple Precision/Recall/F1
+**What it measures**: Triple-level accuracy treating each (subject, predicate, object) as a unit.
+
+**Formulas**:
+- **Precision**: `|Correct Triples| / |Predicted Triples|` - How many predicted triples are correct?
+- **Recall**: `|Correct Triples| / |Ground Truth Triples|` - How many ground truth triples were found?
+- **F1**: `2 × (Precision × Recall) / (Precision + Recall)` - Harmonic mean
+
+**Range**: 0-1 (higher is better)
+
+**When to use**: Detailed analysis distinguishing hallucination (low precision) from incompleteness (low recall).
+
+**Example**:
+```python
+predicted_triples = {('Q937', 'P31', 'Q5'), ('Q937', 'P27', 'Q30')}
+ground_truth_triples = {('Q937', 'P31', 'Q5'), ('Q937', 'P27', 'Q183')}
+# Precision: 1/2 = 0.5 (one correct out of two predicted)
+# Recall: 1/2 = 0.5 (one found out of two ground truth)
+# F1: 0.5
+```
+
+#### 5. Graph Edit Distance (Optional)
+**What it measures**: Structural similarity based on minimum edit operations needed to transform one graph into another.
+
+**Range**: 0-1 (higher is better, 1 = identical)
+
+**When to use**: When graph structure matters (multi-hop reasoning paths).
+
+**Note**: Computationally expensive, disabled by default.
+
+### Configuration
+
+Metrics are configured in `evaluation_config.yaml`:
+
+```yaml
+evaluation:
+  enabled: true
+  
+  metrics:
+    semantic_similarity:
+      enabled: true
+      embedding_model: "sentence-transformers/all-MiniLM-L6-v2"
+    
+    entity_iou:
+      enabled: true
+    
+    property_iou:
+      enabled: true
+    
+    triple_metrics:
+      enabled: true
+    
+    graph_edit_distance:
+      enabled: false  # Expensive, off by default
+```
+
+### Interpreting Results
+
+**High Precision, Low Recall**: Model is conservative, only predicting what it's confident about but missing information.
+
+**Low Precision, High Recall**: Model is generating too much, including incorrect information (hallucination).
+
+**High IoU, Low Triple F1**: Correct entities/properties but wrong relationships.
+
+**Low IoU, High Triple F1**: Few entities but correct relationships among them.
+
+### Dataset Sampling
+
+Sample questions by difficulty for targeted evaluation:
+
+```python
+from backend.core.datasets.question_answering import create_lcquad2_loader
+
+loader = create_lcquad2_loader("datasets/LC-QuAD2.0/dataset/test.json")
+
+# Sample 100 questions with 1-3 entities
+easy_questions = loader.sample_random(
+    n=100,
+    seed=42,
+    min_entities=1,
+    max_entities=3,
+    subgraph_types=["center", "simple question left"]
+)
+
+# Sample 50 complex questions
+hard_questions = loader.sample_random(
+    n=50,
+    seed=42,
+    min_entities=4,
+    min_properties=3,
+    subgraph_types=["left-subgraph", "right-subgraph"]
+)
+```
+
+**Sampling Parameters**:
+- `n`: Number of samples
+- `seed`: Random seed for reproducibility
+- `min_entities` / `max_entities`: Entity count in SPARQL
+- `min_properties` / `max_properties`: Property count in SPARQL
+- `min_question_length` / `max_question_length`: Question length in words
+- `subgraph_types`: Filter by query pattern (e.g., "simple question left", "right-subgraph")
+- `template_ids`: Filter by template ID
+- `has_answer`: Filter by whether ground truth answer exists
+
+---
+
+## 🧪 Testing
+

@@ -37,6 +37,21 @@ class BaseAgent(ABC):
             **kwargs: Hyperparameters like temperature, max_tokens, top_p, etc.
         """
         pass
+
+    async def execute_tool(self, tool_name: str, **kwargs) -> Any:
+        """Execute a tool using the agent's toolbox.
+        
+        Args:
+            tool_name: Name of the tool to execute
+            **kwargs: Arguments for the tool
+            
+        Returns:
+            Result of the tool execution
+        """
+        if self.toolbox is None:
+            raise ValueError(f"Agent has no toolbox configured. Cannot execute tool '{tool_name}'.")
+        
+        return await self.toolbox.execute_tool(tool_name, **kwargs)
     
     def process_tool_call(self, tool_name: str, parameters: Dict) -> Any:
         """Process a tool call using the toolbox."""

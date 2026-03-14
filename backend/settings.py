@@ -4,25 +4,45 @@ from pathlib import Path
 
 class LLMSettings:
     def __init__(self, provider="openai", api_key=None, model="openai-pro", temperature=0.7, max_tokens=4096,
-                 metacognition_model=None, evaluation_model=None, exploration_model=None, update_model=None):
+                 metacognition_model=None, evaluation_model=None, exploration_model=None, update_model=None,
+                 preparation_model=None, planner_model=None, executor_model=None,
+                 use_atomic_execution=False, use_dspy_planner=False, planner_mode=None):
         self.provider = provider
         self.api_key = api_key
         self.model = model  # Default/fallback model
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.use_atomic_execution = use_atomic_execution
+        self.use_dspy_planner = use_dspy_planner
+        
+        # Planner Mode Logic: 'none', 'prompt', 'dspy'
+        # If planner_mode is explicitly set, use it.
+        # Otherwise, infer from legacy flags for backward compatibility.
+        if planner_mode:
+            self.planner_mode = planner_mode.lower()
+        else:
+            # Legacy mapping
+            if use_dspy_planner:
+                self.planner_mode = "dspy"
+            else:
+                # Based on recent changes, False means skip planner
+                self.planner_mode = "none"
         
         # Specific models for different operations
-        # Default: metacognition and evaluation use GPT-5, exploration and update use GPT-4o
         self.metacognition_model = metacognition_model or "gpt-5"
         self.evaluation_model = evaluation_model or "gpt-5"
         self.exploration_model = exploration_model or "gpt-4o"
         self.update_model = update_model or "gpt-4o"
+        self.preparation_model = preparation_model
+        self.planner_model = planner_model
+        self.executor_model = executor_model
     
     def get_model_for_operation(self, operation: str) -> str:
         """Get the appropriate model for a specific operation.
         
         Args:
-            operation: One of 'metacognition', 'evaluation', 'exploration', 'update', or 'default'
+            operation: One of 'metacognition', 'evaluation', 'exploration', 'update', 
+                      'preparation', 'planner', 'executor', or 'default'
             
         Returns:
             The model name to use for the given operation
@@ -32,10 +52,14 @@ class LLMSettings:
             'evaluation': self.evaluation_model,
             'exploration': self.exploration_model,
             'update': self.update_model,
+            'preparation': self.preparation_model,
+            'planner': self.planner_model,
+            'executor': self.executor_model,
             'default': self.model
         }
         
-        return operation_models.get(operation, self.model)
+        # Fallback to default model if specific model is None
+        return operation_models.get(operation) or self.model
 
 class WikidataSettings:
     def __init__(self, timeout=30, max_results=100, default_language="en"):

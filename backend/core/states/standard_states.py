@@ -1,6 +1,17 @@
 from .base_state import State, StateContext
 from typing import Dict, Any, List, Optional
 import json
+import uuid
+
+_GRAPH_WRITE_TOOLS = {
+    "fetch_node": "add_node",
+    "fetch_relationship_from_node": "add_edge",
+    "fetch_relationship_to_node": "add_edge",
+    "remove_node": "remove_node",
+    "remove_edge": "remove_edge",
+    "add_node": "add_node",
+    "add_edge": "add_edge",
+}
 
 # Import prompts from the original location for now
 from ..orchestrator.multi_stage.prompts import (
@@ -502,7 +513,51 @@ class GraphUpdateState(State):
     def __init__(self):
         super().__init__("GRAPH_UPDATE")
         self._toolbox = None
-        
+
+    @staticmethod
+    def _build_proposal(tool_name: str, args: dict, rationale: str = "") -> dict:
+        action = _GRAPH_WRITE_TOOLS.get(tool_name, "add_node")
+        return {
+            "type": "graph_proposal",
+            "proposal_id": str(uuid.uuid4()),
+            "action": action,
+            "payload": args,
+            "rationale": rationale,
+        }
+
+    async def _guarded_execute(
+        self, context: StateContext, tool_name: str, args: dict, context_tag: str, rationale: str = ""
+    ) -> str:
+        if tool_name not in _GRAPH_WRITE_TOOLS:
+            return await context.execute_tool(tool_name, args, context_tag)
+
+        proposal = self._build_proposal(tool_name, args, rationale)
+
+        if context.event_callback:
+            await context.event_callback(proposal)
+
+        proceed = True
+        if context.pre_commit_hook:
+            proceed = await context.pre_commit_hook(proposal)
+
+        if not proceed:
+            return f"[SKIPPED by human: {proposal['proposal_id']}]"
+
+        result = await context.execute_tool(tool_name, args, context_tag)
+
+        if context.event_callback:
+            await context.event_callback({
+                "type": "graph_update",
+                "action": proposal["action"],
+                "payload": proposal["payload"],
+            })
+        return result
+
+    async def _execute_single_tool(
+        self, context: StateContext, tool_name: str, refined_args: dict, phase: str
+    ) -> str:
+        return await self._guarded_execute(context, tool_name, refined_args, phase)
+
     def get_toolbox(self, context: StateContext) -> Any:
         if self._toolbox: 
             return self._toolbox
@@ -616,12 +671,24 @@ class GraphUpdateState(State):
             update_model = context.llm_settings.update_model or context.llm_settings.model
             
             response = await context.query_llm(
-                prompt.get_messages(), 
-                tools=tools, 
+                prompt.get_messages(),
+                tools=tools,
                 operation_type="update",
                 model=update_model
             )
-            await context.execute_tool_calls(response, "graph_update")
+            if response.tool_calls:
+                for tool_call in response.tool_calls:
+                    if isinstance(tool_call, dict):
+                        tool_name = tool_call.get("function", {}).get("name")
+                        args_str = tool_call.get("function", {}).get("arguments", "{}")
+                    else:
+                        tool_name = tool_call.function.name
+                        args_str = tool_call.function.arguments
+                    try:
+                        args = json.loads(args_str)
+                        await self._guarded_execute(context, tool_name, args, "graph_update")
+                    except Exception as e:
+                        context.log(f"Failed to execute graph update tool {tool_name}: {e}", level=40, tag="ERROR")
             response_text_for_eval = response.content
             
         # Transition to evaluation

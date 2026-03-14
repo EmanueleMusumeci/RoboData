@@ -3,6 +3,7 @@ fastapi
 hypercorn
 python-dotenv
 pydantic>=2.0.0
+adjustText
 requests>=2.31.0
 aiohttp>=3.8.0
 PyYAML>=6.0
@@ -29,4 +30,12 @@ aiosqlite
 wikidata
 kif
 pyvis
-google-generativeai
+pandas
+matplotlib
+seaborn
+
+# Answer Accuracy Evaluation
+sentence-transformers>=2.2.0
+SPARQLWrapper>=2.0.0
+scikit-learn>=1.0.0
+networkx>=3.0

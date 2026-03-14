@@ -110,25 +110,11 @@ class RoboDataLogger:
         Initialize the RoboData logger.
         
         Args:
-            experiment_id: Unique identifier for the experiment (defaults to timestamp)
-            log_dir: Directory to store log files (defaults to RoboData/experiments/{experiment_id})
+            experiment_id: Unique identifier for the experiment
+            log_dir: Directory to store log files
         """
-        # Generate experiment ID if not provided
-        if experiment_id is None:
-            experiment_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-        
         self.experiment_id = experiment_id
-        
-        # Set up log directory
-        if log_dir is None:
-            # Default to RoboData/experiments/{experiment_id}
-            # Path calculation: backend/core/logging.py -> backend/core -> backend -> RoboData
-            robodata_root = Path(__file__).parent.parent.parent
-            self.log_dir = robodata_root / "experiments" / experiment_id
-        else:
-            self.log_dir = Path(log_dir)
-            
-        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.log_dir = log_dir
         
         # Create main logger
         self.logger = logging.getLogger('robodata')
@@ -139,19 +125,24 @@ class RoboDataLogger:
         
         # Add custom log levels
         for level in LogLevel:
-            logging.addLevelName(level.value, level.name)
+            try:
+                logging.addLevelName(level.value, level.name)
+            except:
+                pass # Already added
         
-        # Set up handlers
-        self._setup_handlers()
+        # Set up console handler (always active)
+        self._setup_console_handler()
         
-        # Log initialization
-        self.logger.info(f"RoboData Logger initialized - Experiment ID: {experiment_id}")
-        self.logger.info(f"Log directory: {self.log_dir}")
+        # Set up file handler only if experiment_id is provided
+        if self.experiment_id:
+            self._setup_file_handler()
+            self.logger.info(f"RoboData Logger initialized - Experiment ID: {experiment_id}")
+            self.logger.info(f"Log directory: {self.log_dir}")
+        else:
+            self.logger.debug("RoboData Logger initialized (Console only - waiting for experiment_id)")
     
-    def _setup_handlers(self):
-        """Set up console and file handlers with appropriate formatters."""
-        
-        # Console handler with colors
+    def _setup_console_handler(self):
+        """Set up console handler with appropriate formatter."""
         console_handler = logging.StreamHandler(sys.stdout)
         console_handler.setLevel(logging.DEBUG)
         
@@ -160,6 +151,26 @@ class RoboDataLogger:
             fmt='%(message)s'
         )
         console_handler.setFormatter(console_formatter)
+        
+        # Mark console records for coloring
+        def add_color_filter(record):
+            record.add_color = True
+            return True
+        console_handler.addFilter(add_color_filter)
+        
+        self.logger.addHandler(console_handler)
+
+    def _setup_file_handler(self):
+        """Set up file handler with appropriate formatter and directory creation."""
+        if not self.experiment_id:
+            return
+
+        # Default log directory calculation if not provided
+        if self.log_dir is None:
+            robodata_root = Path(__file__).parent.parent.parent
+            self.log_dir = robodata_root / "experiments" / self.experiment_id
+            
+        self.log_dir.mkdir(parents=True, exist_ok=True)
         
         # File handler for detailed logs
         detailed_log_file = self.log_dir / f"{self.experiment_id}_detailed.log"
@@ -173,15 +184,8 @@ class RoboDataLogger:
         )
         file_handler.setFormatter(file_formatter)
         
-        # Add handlers to logger
-        self.logger.addHandler(console_handler)
+        # Add handler to logger
         self.logger.addHandler(file_handler)
-        
-        # Mark console records for coloring
-        def add_color_filter(record):
-            record.add_color = True
-            return True
-        console_handler.addFilter(add_color_filter)
     
     def turn_separator(self, turn_number: int, context: str = ""):
         """Log a turn separator for better readability."""
@@ -323,18 +327,33 @@ _global_logger: Optional[RoboDataLogger] = None
 
 
 def get_logger() -> RoboDataLogger:
-    """Get the global logger instance."""
+    """Get the global logger instance. Initializes as console-only if not yet setup."""
     global _global_logger
     if _global_logger is None:
+        # Create a placeholder logger without experiment_id to prevent directory creation
         _global_logger = RoboDataLogger()
     return _global_logger
 
 
 def setup_logger(experiment_id: Optional[str] = None, log_dir: Optional[str] = None) -> RoboDataLogger:
-    """Set up and return the global logger instance."""
+    """Set up and return the global logger instance with a specific experiment ID."""
     global _global_logger
     log_dir_path = Path(log_dir) if log_dir else None
-    _global_logger = RoboDataLogger(experiment_id=experiment_id, log_dir=log_dir_path)
+    
+    if _global_logger is not None:
+        # Update existing logger with new experiment_id and re-setup handlers
+        _global_logger.experiment_id = experiment_id
+        _global_logger.log_dir = log_dir_path
+        
+        # Re-initialize handlers (this will add the file handler if experiment_id is now set)
+        _global_logger.logger.handlers.clear()
+        _global_logger._setup_console_handler()
+        if experiment_id:
+            _global_logger._setup_file_handler()
+            _global_logger.logger.info(f"RoboData Logger re-initialized - Experiment ID: {experiment_id}")
+    else:
+        _global_logger = RoboDataLogger(experiment_id=experiment_id, log_dir=log_dir_path)
+        
     return _global_logger
 
 

@@ -46,8 +46,12 @@ def create_remote_exploration_toolbox() -> Toolbox:
     
     return toolbox
 
-def create_graph_update_toolbox() -> Toolbox:
-    """Create toolbox for updating local graph."""
+def create_graph_update_toolbox(enable_ontology: bool = False) -> Toolbox:
+    """Create toolbox for updating local graph.
+    
+    Args:
+        enable_ontology: Whether to include offline ontology tools
+    """
     toolbox = Toolbox()
     
     # Graph database tools for adding/updating data
@@ -62,6 +66,20 @@ def create_graph_update_toolbox() -> Toolbox:
     toolbox.register_tool(RemoveNodeTool())
     toolbox.register_tool(RemoveEdgeTool())
     
+    # Add SPARQL query support for graph update (useful for verification/retrieval before update)
+    from ...toolbox.wikidata.queries import SPARQLQueryTool
+    toolbox.register_tool(SPARQLQueryTool())
+    
+    # Offline Ontology tools - Only valid if in Ontology Mode
+    if enable_ontology:
+        from ...toolbox.offline_ontology.ontology_tools import (
+            FetchNodeFromOntologyTool, FetchRelationshipFromOntologyTool, 
+            FetchReverseRelationshipFromOntologyTool
+        )
+        toolbox.register_tool(FetchNodeFromOntologyTool())
+        toolbox.register_tool(FetchRelationshipFromOntologyTool())
+        toolbox.register_tool(FetchReverseRelationshipFromOntologyTool())
+
     return toolbox
 
 def create_evaluation_toolbox() -> Toolbox:

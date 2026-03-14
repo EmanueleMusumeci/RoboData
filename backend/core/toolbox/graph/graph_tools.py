@@ -178,8 +178,7 @@ class GetNodeTool(Tool):
     def __init__(self):
         super().__init__(
             name="get_node",
-            description="Get a node from the local knowledge graph by ID" \
-            "USEFUL FOR: retrieving node details to understand its properties and relationships in the local graph."
+            description="Retrieve node details, properties, and relationships from the local graph by ID."
         )
     
     def get_definition(self) -> ToolDefinition:
@@ -272,8 +271,7 @@ class GetEdgeTool(Tool):
     def __init__(self):
         super().__init__(
             name="get_edge",
-            description="Get an edge from the local knowledge graph by ID." \
-            "USEFUL FOR: retrieving edges to understand relationships between entities in the local graph. Navigate the local knowledge graph effectively."
+            description="Retrieve edge details and source/target info from the local graph by ID."
         )
     
     def get_definition(self) -> ToolDefinition:
@@ -348,9 +346,7 @@ class FetchNodeTool(Tool):
     def __init__(self):
         super().__init__(
             name="fetch_node",
-            description="Fetch a Wikidata entity by ID and add it to the local graph database." \
-            "USEFUL FOR: fetching entities from Wikidata and adding them to the local graph for further exploration. Minimizes the chance of hallucinations when adding an entity to the local graph."
-
+            description="Fetch a remote entity by ID and store it in the local graph database."
         )
     
     def get_definition(self) -> ToolDefinition:
@@ -368,7 +364,7 @@ class FetchNodeTool(Tool):
             return_description="ID of the created entity in the local graph. Side-effect: adds the entity to the local graph."
         )
     
-    async def execute(self, **kwargs) -> str:
+    async def execute(self, **kwargs) -> Dict[str, Any]:
         """Fetch a Wikidata entity and add it to the local graph."""
         entity_id = kwargs.get("entity_id")
         if not entity_id:
@@ -386,7 +382,7 @@ class FetchNodeTool(Tool):
         # Check if entity already exists
         existing_entity = await graph.get_entity(entity_id)
         if existing_entity:
-            return f"Entity {entity_id} already exists in the local graph"
+            return {"id": entity_id, "label": existing_entity.label, "status": "already_exists"}
         
         # Convert to local graph schema
         node = Node(
@@ -399,13 +395,19 @@ class FetchNodeTool(Tool):
             }
         )
         
-        return await graph.add_entity(node)
+        await graph.add_entity(node)
+        return {"id": entity.id, "label": entity.label, "status": "added"}
 
-    def format_result(self, result: str) -> str:
+    def format_result(self, result: Any) -> str:
         """Format the result into a readable, concise string."""
-        if "already exists" in result:
-            return result
-        return f"Wikidata entity successfully fetched and added to local graph. Node ID: {result}"
+        if isinstance(result, dict):
+            status = result.get("status")
+            id = result.get("id")
+            label = result.get("label")
+            if status == "already_exists":
+                return f"Entity {label} ({id}) already exists in the local graph."
+            return f"Successfully fetched and added: {label} ({id})."
+        return str(result)
 
 class FetchRelationshipTool(Tool):
     """Tool for fetching all Wikidata statements for a specific property from a subject entity and adding them to the local graph."""
@@ -413,11 +415,7 @@ class FetchRelationshipTool(Tool):
     def __init__(self):
         super().__init__(
             name="fetch_relationship_from_node",
-            description="Fetch ALL Wikidata statements for a specific property from a subject entity and add them to the local graph database. " \
-            "This tool fetches the subject entity, retrieves all statements for the specified property, then fetches all object entities " \
-            "and creates relationships between the subject and each object in the local graph. " \
-            "USEFUL FOR: comprehensively fetching all relationships of a specific type from Wikidata and adding them to the local graph for exploration. " \
-            "Eliminates hallucinations by only adding relationships that actually exist in Wikidata."
+            description="Comprehensively fetch all relationships of a specific type from a subject entity and add them to the local graph."
         )
     
     def get_definition(self) -> ToolDefinition:
@@ -525,162 +523,99 @@ class FetchRelationshipTool(Tool):
             result["property_label"] = property_id
             result["property_description"] = ""
         
-        # Process each object in the statements
+        # Connect to local graph
+        graph = get_knowledge_graph()
+        if not await graph.is_connected():
+            await graph.connect()
+            
+        # Get existing relationships to avoid duplicates
+        existing_relationships = await graph.get_entity_relationships(subject_id)
+        
+        # Process objects in batches
+        entities_to_fetch = []
+        relationships_to_create = [] # List of (target_id, label, description, is_entity)
+        
         for object_key in object_ids:
-            try:
-                # Get the statement data for this object
-                statement_data = property_statements[object_key]
-                datavalue = statement_data.get("datavalue")
-                datatype = statement_data.get("datatype")
+            statement_data = property_statements[object_key]
+            datavalue = statement_data.get("datavalue")
+            is_entity = datavalue and datavalue.get("type") == "wikibase-entityid"
+            
+            if is_entity:
+                object_id = object_key
+                # Check if relationship already exists
+                if any(rel.source_id == subject_id and rel.target_id == object_id and rel.type == property_id 
+                       for rel in existing_relationships):
+                    result["relationships_skipped"].append({"object_id": object_id, "reason": "already exists"})
+                    continue
                 
-                # Determine if this is an entity reference or a literal value
-                is_entity = datavalue and datavalue.get("type") == "wikibase-entityid"
-                
-                if is_entity:
-                    # This is an entity reference - treat as before
-                    object_id = object_key  # object_key is the entity ID
-                    object_label = object_id  # Default label
-                    
-                    # Check if relationship already exists in local graph
-                    existing_relationships = await graph.get_entity_relationships(subject_id)
-                    relationship_exists = False
-                    for rel in existing_relationships:
-                        if (rel.source_id == subject_id and rel.target_id == object_id and 
-                            rel.type == property_id):
-                            relationship_exists = True
-                            break
-                    
-                    if relationship_exists:
-                        result["relationships_skipped"].append({
-                            "object_id": object_id,
-                            "reason": "already exists in local graph"
-                        })
-                        continue
-                    
-                    # Fetch and add/merge object entity
-                    existing_object = await graph.get_entity(object_id)
-                    if existing_object:
-                        object_label = existing_object.label
-                        result["operations"].append(f"Object {object_id} already exists in local graph, skipping")
-                    else:
-                        try:
-                            # Fetch object from Wikidata
-                            api_data = await wikidata_api.get_entity(object_id)
-                            object_entity = convert_api_entity_to_model(api_data)
-                            object_label = object_entity.label
-                            
-                            # Add to local graph
-                            object_node = Node(
-                                node_id=object_entity.id,
-                                node_type="WikidataEntity",
-                                label=object_entity.label,
-                                description=object_entity.description or "",
-                                properties={
-                                    "wikidata_link": object_entity.link,
-                                }
-                            )
-                            
-                            await graph.add_entity(object_node)
-                            result["operations"].append(f"Object {object_id} ({object_entity.label}) added to local graph")
-                        except Exception as e:
-                            result["operations"].append(f"Failed to fetch/add object {object_id}: {str(e)}")
-                            result["relationships_skipped"].append({
-                                "object_id": object_id,
-                                "reason": f"failed to fetch object: {str(e)}"
-                            })
-                            continue
-                    
-                    # Create the relationship to entity
-                    edge = Edge(
-                        source_id=subject_id,
-                        target_id=object_id,
-                        relationship_type=property_id,
-                        label=result["property_label"],
-                        description=result["property_description"] or "",
-                        properties={
-                            "wikidata_link": f"https://www.wikidata.org/wiki/Property:{property_id}"
-                        }
-                    )
-                    
-                    edge_id = await graph.add_relationship(edge)
-                    result["relationships_created"].append({
-                        "object_id": object_id,
-                        "object_label": object_label,
-                        "edge_id": edge_id,
-                        "value_type": "entity"
-                    })
-                    result["operations"].append(f"Relationship {subject_id} -[{property_id}:{result['property_label']}]-> {object_id} created with ID: {edge_id}")
-                    
+                # Check if object exists locally
+                existing_object = await graph.get_entity(object_id)
+                if existing_object:
+                    relationships_to_create.append((object_id, existing_object.label, existing_object.description, True))
                 else:
-                    # This is a literal value (date, string, number, etc.)
-                    literal_value = object_key
-                    literal_node_id = f"{subject_id}_{property_id}_{hash(literal_value)}"
-                    
-                    # Check if this literal relationship already exists
-                    existing_relationships = await graph.get_entity_relationships(subject_id)
-                    relationship_exists = False
-                    for rel in existing_relationships:
-                        if (rel.source_id == subject_id and rel.target_id == literal_node_id and 
-                            rel.type == property_id):
-                            relationship_exists = True
-                            break
-                    
-                    if relationship_exists:
-                        result["relationships_skipped"].append({
-                            "object_id": literal_node_id,
-                            "reason": "already exists in local graph"
-                        })
-                        continue
-                    
-                    # Create or get literal value node
-                    existing_literal = await graph.get_entity(literal_node_id)
-                    if not existing_literal:
-                        # Create a literal value node
-                        literal_node = Node(
-                            node_id=literal_node_id,
-                            node_type="LiteralValue",
-                            label=str(literal_value),
-                            description=f"{datatype} value: {literal_value}",
-                            properties={
-                                "value": literal_value,
-                                "datatype": datatype,
-                                "wikidata_property": property_id
-                            }
-                        )
-                        
-                        await graph.add_entity(literal_node)
-                        result["operations"].append(f"Literal value node {literal_node_id} created for value: {literal_value}")
-                    
-                    # Create the relationship to literal value
-                    edge = Edge(
-                        source_id=subject_id,
-                        target_id=literal_node_id,
-                        relationship_type=property_id,
-                        label=result["property_label"],
-                        description=result["property_description"] or "",
-                        properties={
-                            "wikidata_link": f"https://www.wikidata.org/wiki/Property:{property_id}",
-                            "literal_value": literal_value,
-                            "datatype": datatype
-                        }
-                    )
-                    
-                    edge_id = await graph.add_relationship(edge)
-                    result["relationships_created"].append({
-                        "object_id": literal_node_id,
-                        "object_label": str(literal_value),
-                        "edge_id": edge_id,
-                        "value_type": "literal",
-                        "datatype": datatype
-                    })
-                    result["operations"].append(f"Relationship {subject_id} -[{property_id}:{result['property_label']}]-> {literal_node_id} (literal: {literal_value}) created with ID: {edge_id}")
+                    entities_to_fetch.append(object_id)
+            else:
+                # Handle literal
+                literal_value = object_key
+                literal_node_id = f"{subject_id}_{property_id}_{hash(str(literal_value))}"
                 
+                if any(rel.source_id == subject_id and rel.target_id == literal_node_id and rel.type == property_id 
+                       for rel in existing_relationships):
+                    result["relationships_skipped"].append({"object_id": literal_node_id, "reason": "already exists"})
+                    continue
+                    
+                relationships_to_create.append((literal_node_id, str(literal_value), "", False))
+
+        # Batch fetch missing entities
+        if entities_to_fetch:
+            try:
+                fetched_entities = await wikidata_api.get_entities(entities_to_fetch)
+                for edata in fetched_entities:
+                    label = edata['labels'].get('en', edata['id'])
+                    description = edata['descriptions'].get('en', "")
+                    node = Node(
+                        node_id=edata['id'],
+                        node_type="WikidataEntity",
+                        label=label,
+                        description=description,
+                        properties={"wikidata_link": edata['link']}
+                    )
+                    await graph.add_entity(node)
+                    relationships_to_create.append((edata['id'], label, description, True))
+                    result["operations"].append(f"Added node {edata['id']} ({label}) via batch fetch")
             except Exception as e:
-                result["operations"].append(f"Failed to process object {object_key}: {str(e)}")
-                result["relationships_skipped"].append({
-                    "object_id": object_key,
-                    "reason": f"processing error: {str(e)}"
-                })
+                result["operations"].append(f"Batch fetch failed: {str(e)}")
+
+        # Create relationships
+        for target_id, label, description, is_entity in relationships_to_create:
+            if not is_entity:
+                # Create literal node if missing
+                existing_literal = await graph.get_entity(target_id)
+                if not existing_literal:
+                    literal_node = Node(
+                        node_id=target_id,
+                        node_type="LiteralValue",
+                        label=label,
+                        description="",
+                        properties={"value": label}
+                    )
+                    await graph.add_entity(literal_node)
+            
+            edge = Edge(
+                source_id=subject_id,
+                target_id=target_id,
+                relationship_type=property_id,
+                label=result["property_label"],
+                description=result["property_description"] or "",
+                properties={"wikidata_link": f"https://www.wikidata.org/wiki/Property:{property_id}"}
+            )
+            edge_id = await graph.add_relationship(edge)
+            result["relationships_created"].append({
+                "object_id": target_id,
+                "object_label": label,
+                "edge_id": edge_id,
+                "value_type": "entity" if is_entity else "literal"
+            })
         
         return result
 
@@ -1720,7 +1655,7 @@ class CypherQueryTool(Tool):
     def __init__(self):
         super().__init__(
             name="cypher_query",
-            description="Execute a Cypher query against the graph database"
+            description="Execute a valid Cypher query against the graph database. You must provide actual Cypher code (e.g., 'MATCH (n) RETURN n'), NOT a natural language question."
         )
     
     def get_definition(self) -> ToolDefinition:
@@ -1731,7 +1666,7 @@ class CypherQueryTool(Tool):
                 ToolParameter(
                     name="cypher_query",
                     type="string",
-                    description="The Cypher query to execute"
+                    description="The exact Cypher code to execute (e.g. 'MATCH (n:Person) RETURN n.name'). Do NOT use natural language."
                 ),
                 ToolParameter(
                     name="parameters",

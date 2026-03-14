@@ -75,7 +75,7 @@ class Metacognition:
             available_tools: Optional dict of available tools by category (local_exploration, remote_exploration, graph_update, evaluation)
             
         Returns:
-            Detected strategy description or "no recognizable strategy"
+            Tuple[str, Dict[str, Any]]: (Detected strategy description, Usage stats)
         """
         # Build enhanced context with statistics if available
         statistics_context = ""
@@ -175,11 +175,21 @@ Current task outcome assessment:
             strategy_text = response.content.strip()
             
             log_debug(f"Strategic assessment result: {strategy_text}", "METACOGNITION_STRATEGY")
-            return strategy_text
+            
+            # Extract usage stats
+            usage = {
+                "model": getattr(response, "model", model or "unknown"),
+                "tokens": getattr(response, "usage", None) or {
+                    "prompt_tokens": len(str(messages)) // 4,
+                    "completion_tokens": len(strategy_text) // 4,
+                    "total_tokens": (len(str(messages)) + len(strategy_text)) // 4
+                }
+            }
+            return strategy_text, usage
             
         except Exception as e:
             log_debug(f"Error in strategic assessment: {e}", "METACOGNITION_ERROR")
-            return "no recognizable strategy"
+            return "no recognizable strategy", {}
     
     async def meta_observe(self, 
                           detected_strategy: str, 
@@ -201,7 +211,7 @@ Current task outcome assessment:
             available_tools: Optional dict of available tools by category
             
         Returns:
-            Strategic suggestion or None if no action needed
+            Tuple[Optional[str], Dict[str, Any]]: (Strategic suggestion, Usage stats)
         """
         previous_obs_text = ""
         if self.previous_observation:
@@ -307,15 +317,25 @@ Current task outcome assessment:
             
             log_debug(f"Meta-observation result: {suggestion}", "METACOGNITION_META")
             
+            # Extract usage stats
+            usage = {
+                "model": getattr(response, "model", model or "unknown"),
+                "tokens": getattr(response, "usage", None) or {
+                    "prompt_tokens": len(str(messages)) // 4,
+                    "completion_tokens": len(suggestion) // 4,
+                    "total_tokens": (len(str(messages)) + len(suggestion)) // 4
+                }
+            }
+            
             # Return suggestion only if it's actionable
             if suggestion and not any(phrase in suggestion.lower() for phrase in ["do nothing", "no action", "no change needed"]):
-                return suggestion
+                return suggestion, usage
             else:
-                return None
+                return None, usage
                 
         except Exception as e:
             log_debug(f"Error in meta-observation: {e}", "METACOGNITION_ERROR")
-            return None
+            return None, {}
     
     async def process_metacognitive_cycle(self, 
                                         action_sequence: str, 
@@ -338,22 +358,44 @@ Current task outcome assessment:
             available_tools: Optional dict of available tools by category
             
         Returns:
-            Strategic suggestion if any corrections are needed, None otherwise
+            Dict[str, Any]: Result containing 'suggestion', 'model', 'tokens', 'duration'
         """
         log_debug("Starting metacognitive cycle", "METACOGNITION")
         
         # Phase 1: Strategic Assessment
-        detected_strategy = await self.assess_strategy(action_sequence, task_outcome, query, current_turn, max_turns, statistics_data, available_tools)
+        import time
+        start_time = time.time()
+        
+        # Phase 1: Strategic Assessment
+        detected_strategy, usage1 = await self.assess_strategy(action_sequence, task_outcome, query, current_turn, max_turns, statistics_data, available_tools)
         
         # Phase 2: Meta-Observation
-        suggestion = await self.meta_observe(detected_strategy, task_outcome, query, current_turn, max_turns, available_tools)
+        suggestion, usage2 = await self.meta_observe(detected_strategy, task_outcome, query, current_turn, max_turns, available_tools)
+        
+        duration = time.time() - start_time
+        
+        # Aggregate usage
+        total_tokens = {
+            "prompt_tokens": usage1.get("tokens", {}).get("prompt_tokens", 0) + usage2.get("tokens", {}).get("prompt_tokens", 0),
+            "completion_tokens": usage1.get("tokens", {}).get("completion_tokens", 0) + usage2.get("tokens", {}).get("completion_tokens", 0),
+            "total_tokens": usage1.get("tokens", {}).get("total_tokens", 0) + usage2.get("tokens", {}).get("total_tokens", 0)
+        }
+        
+        # Use model from either phase (likely same)
+        model = usage1.get("model") or usage2.get("model") or "unknown"
         
         if suggestion:
             log_debug(f"Metacognitive suggestion generated: {suggestion}", "METACOGNITION")
         else:
             log_debug("No metacognitive intervention needed", "METACOGNITION")
             
-        return suggestion
+        return {
+            "suggestion": suggestion,
+            "tokens": total_tokens,
+            "model": model,
+            "duration": duration,
+            "strategy": detected_strategy
+        }
     
     def get_previous_observation(self) -> Optional[MetacognitiveObservation]:
         """Get the previous metacognitive observation."""

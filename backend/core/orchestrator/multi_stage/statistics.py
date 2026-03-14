@@ -17,6 +17,43 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
+# Cost rates per 1M tokens (Input, Output)
+COST_RATES = {
+    "gpt-5.2": (15.00, 60.00), # Hypothetical high-end
+    "gpt-5-mini": (0.15, 0.60), # Alias for mini
+    "gpt-4o": (2.50, 10.00),
+    "gpt-4o-2024-05-13": (2.50, 10.00),
+    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-3.5-turbo": (0.50, 1.50),
+    "claude-3-opus": (15.00, 75.00),
+    "claude-3-sonnet": (3.00, 15.00),
+    "claude-3-haiku": (0.25, 1.25),
+}
+
+def calculate_cost(model: str, input_tokens: int, output_tokens: int) -> float:
+    """Calculate estimated cost in USD based on model and token counts."""
+    if not model:
+        return 0.0
+        
+    # Normalize model name match
+    model_lower = model.lower()
+    rates = (0.0, 0.0)
+    
+    # Exact match first
+    if model_lower in COST_RATES:
+        rates = COST_RATES[model_lower]
+    else:
+        # Prefix match
+        for key, val in COST_RATES.items():
+            if model_lower.startswith(key):
+                rates = val
+                break
+    
+    input_rate, output_rate = rates
+    # Rates are per 1M tokens
+    cost = (input_tokens / 1_000_000 * input_rate) + (output_tokens / 1_000_000 * output_rate)
+    return cost
+
 
 @dataclass
 class AttemptHistory:
@@ -100,6 +137,7 @@ class InferenceEvent:
     tokens: Optional[Dict[str, int]] = None
     model: Optional[str] = None
     context_type: str = "orchestrator"  # "orchestrator" or "metacognition"
+    estimated_cost: float = 0.0
 
 
 @dataclass
@@ -110,6 +148,8 @@ class MetacognitionEvent:
     duration: float
     suggestion: Optional[str] = None
     tokens: Optional[Dict[str, int]] = None
+    model: Optional[str] = None
+    estimated_cost: float = 0.0
 
 
 @dataclass
@@ -301,7 +341,12 @@ class OrchestratorStatistics:
             duration=duration,
             tokens=tokens,
             model=model,
-            context_type=context_type
+            context_type=context_type,
+            estimated_cost=calculate_cost(
+                model=model, 
+                input_tokens=tokens.get("prompt_tokens", 0) if tokens else 0,
+                output_tokens=tokens.get("completion_tokens", 0) if tokens else 0
+            ) if tokens else 0.0
         )
         self.inference_events.append(event)
         
@@ -324,7 +369,8 @@ class OrchestratorStatistics:
             
     def record_metacognition_event(self, state: str, duration: float,
                                   suggestion: Optional[str] = None,
-                                  tokens: Optional[Dict[str, int]] = None):
+                                  tokens: Optional[Dict[str, int]] = None,
+                                  model: Optional[str] = None):
         """Record a metacognition cycle."""
         if not self.enable_metacognition:
             return
@@ -334,7 +380,13 @@ class OrchestratorStatistics:
             state=state,
             duration=duration,
             suggestion=suggestion,
-            tokens=tokens
+            tokens=tokens,
+            estimated_cost=calculate_cost(
+                model=model, 
+                input_tokens=tokens.get("prompt_tokens", 0) if tokens else 0,
+                output_tokens=tokens.get("completion_tokens", 0) if tokens else 0
+            ) if tokens else 0.0,
+            model=model
         )
         self.metacognition_events.append(event)
         
@@ -579,18 +631,22 @@ class OrchestratorStatistics:
                     "total_time": 0,
                     "average_time": 0,
                     "total_tokens": 0,
-                    "average_tokens": 0
+                    "average_tokens": 0,
+                    "total_cost": 0.0
                 }
                 
             total_time = sum(e.duration for e in events)
             total_tokens = sum(e.tokens.get("total_tokens", 0) for e in events if e.tokens)
+            total_cost = sum(e.estimated_cost for e in events)
             
             return {
                 "count": len(events),
                 "total_time": total_time,
                 "average_time": total_time / len(events),
                 "total_tokens": total_tokens,
-                "average_tokens": total_tokens / len(events) if events else 0
+                "average_tokens": total_tokens / len(events) if events else 0,
+                "total_cost": total_cost,
+                "average_cost": total_cost / len(events) if events else 0
             }
             
         return {
@@ -605,6 +661,7 @@ class OrchestratorStatistics:
             
         total_time = sum(e.duration for e in self.metacognition_events)
         total_tokens = sum(e.tokens.get("total_tokens", 0) for e in self.metacognition_events if e.tokens)
+        total_cost = sum(e.estimated_cost for e in self.metacognition_events)
         suggestions = [e.suggestion for e in self.metacognition_events if e.suggestion]
         
         return {
@@ -613,6 +670,8 @@ class OrchestratorStatistics:
             "average_time": total_time / len(self.metacognition_events),
             "total_tokens": total_tokens,
             "average_tokens": total_tokens / len(self.metacognition_events),
+            "total_cost": total_cost,
+            "average_cost": total_cost / len(self.metacognition_events),
             "suggestion_count": len(suggestions),
             "suggestion_rate": len(suggestions) / len(self.metacognition_events)
         }
@@ -698,6 +757,14 @@ class OrchestratorStatistics:
         """Export all statistics as a dictionary."""
         total_time = (self.end_time or time.time()) - self.start_time
         
+        # Calculate grand totals
+        inference_stats = self.get_inference_statistics()
+        orch_stats = inference_stats.get("orchestrator", {})
+        meta_stats = inference_stats.get("metacognition") or {}
+        
+        total_tokens = orch_stats.get("total_tokens", 0) + meta_stats.get("total_tokens", 0)
+        total_cost = orch_stats.get("total_cost", 0.0) + meta_stats.get("total_cost", 0.0)
+        
         return {
             # Basic info
             "experiment_id": self.experiment_id,
@@ -705,6 +772,8 @@ class OrchestratorStatistics:
             "start_time": self.start_time,
             "end_time": self.end_time,
             "total_time": total_time,
+            "total_tokens": total_tokens,
+            "total_estimated_cost": total_cost,
             "success": self.success,
             "final_answer": self.final_answer,
             "enable_metacognition": self.enable_metacognition,
@@ -799,87 +868,24 @@ class OrchestratorStatistics:
                         "error_message": t.error_message
                     }
                     for t in self.tool_executions
-                ],
-                "inference_events": [
-                    {
-                        "timestamp": e.timestamp,
-                        "state": e.state,
-                        "substate": e.substate,
-                        "duration": e.duration,
-                        "tokens": e.tokens,
-                        "model": e.model,
-                        "context_type": e.context_type
-                    }
-                    for e in self.inference_events
-                ],
-                "metacognition_events": [
-                    {
-                        "timestamp": e.timestamp,
-                        "state": e.state,
-                        "duration": e.duration,
-                        "suggestion": e.suggestion,
-                        "tokens": e.tokens
-                    }
-                    for e in self.metacognition_events
-                ] if self.enable_metacognition else [],
-                "graph_statistics": [
-                    {
-                        "timestamp": g.timestamp,
-                        "state": g.state,
-                        "substate": g.substate,
-                        "node_count": g.node_count,
-                        "edge_count": g.edge_count,
-                        "relationship_count": g.relationship_count
-                    }
-                    for g in self.graph_statistics
                 ]
             }
         }
-        
-    def save_to_file(self, output_dir: Optional[Union[str, Path]] = None) -> Path:
+
+
+    def save_to_file(self, filepath: Union[str, Path]):
         """Save statistics to a JSON file."""
-        if output_dir is None:
-            output_dir = Path("experiments") / self.experiment_id
-        else:
-            output_dir = Path(output_dir)
-            
-        output_dir.mkdir(parents=True, exist_ok=True)
+        data = self.export_statistics()
         
-        # Create filename with timestamp
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"statistics_{timestamp}.json"
-        filepath = output_dir / filename
+        path = Path(filepath)
+        path.parent.mkdir(parents=True, exist_ok=True)
         
-        # Export and save
-        stats = self.export_statistics()
-        with open(filepath, 'w', encoding='utf-8') as f:
-            json.dump(stats, f, indent=2, ensure_ascii=False, default=str)
+        with open(path, 'w') as f:
+            json.dump(data, f, indent=2, default=str)
             
-        return filepath
+        print(f"📊 Statistics saved to {path}")
 
 
-def create_statistics_collector(experiment_id: str, query: str, 
-                              enable_metacognition: bool = False) -> OrchestratorStatistics:
-    """Factory function to create a statistics collector."""
+def create_statistics_collector(experiment_id: str, query: str, enable_metacognition: bool = False) -> OrchestratorStatistics:
+    """Factory method to create a statistics collector."""
     return OrchestratorStatistics(experiment_id, query, enable_metacognition)
-
-
-if __name__ == "__main__":
-    # Example usage for testing
-    stats = create_statistics_collector("test_experiment", "What is climate change?")
-    
-    # Simulate some activity
-    stats.record_state_transition("READY", "LOCAL_GRAPH_EXPLORATION", inference_time=1.5)
-    
-    start_time = stats.start_tool_execution("cypher_query", {"query": "MATCH (n) RETURN n"}, "local")
-    time.sleep(0.1)  # Simulate tool execution
-    stats.record_tool_execution("cypher_query", {"query": "MATCH (n) RETURN n"}, 
-                                start_time, {"results": []}, "local", success=True)
-    
-    stats.record_inference_event("LOCAL_GRAPH_EXPLORATION", 2.0, 
-                                 tokens={"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150})
-    
-    stats.finalize("Climate change is...", success=True)
-    
-    # Print statistics
-    print(json.dumps(stats.export_statistics(), indent=2, default=str))

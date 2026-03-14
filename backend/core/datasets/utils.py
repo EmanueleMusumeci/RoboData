@@ -8,7 +8,7 @@ import logging
 
 from .dataloader import DataLoader
 from .generic import JSONDataLoader, JSONLDataLoader
-from .question_answering import LCQuadDataLoader
+from .question_answering import LCQuadDataLoader, LCQuAD2DataLoader
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +19,9 @@ LOADER_REGISTRY: Dict[str, Type[DataLoader]] = {
     'jsonl': JSONLDataLoader,
     'lcquad': LCQuadDataLoader,
     'lc-quad': LCQuadDataLoader,  # Alias
+    'lcquad2': LCQuAD2DataLoader,
+    'lc-quad2': LCQuAD2DataLoader,  # Alias
+    'lcquad2.0': LCQuAD2DataLoader,  # Alias
 }
 
 
@@ -79,8 +82,11 @@ def auto_detect_dataset_type(data_path: Union[str, Path]) -> str:
             if isinstance(sample_data, list) and sample_data:
                 first_item = sample_data[0]
                 if isinstance(first_item, dict):
-                    # LC-QUAD typically has 'question' and 'sparql_query' fields
-                    if 'question' in first_item and 'sparql_query' in first_item:
+                    # LC-QuAD 2.0 has 'sparql_wikidata' and 'sparql_dbpedia18'
+                    if 'sparql_wikidata' in first_item or 'sparql_dbpedia18' in first_item:
+                        return 'lcquad2'
+                    # LC-QUAD 1.0 has 'question' and 'sparql_query' fields
+                    elif 'question' in first_item and 'sparql_query' in first_item:
                         return 'lcquad'
             
             return 'json'
@@ -153,7 +159,12 @@ def validate_dataset(loader: DataLoader, sample_size: int = 5) -> Dict[str, Any]
                 continue
             
             # Check for common required fields based on loader type
-            if isinstance(loader, LCQuadDataLoader):
+            if isinstance(loader, LCQuAD2DataLoader):
+                if 'question' not in item:
+                    validation_report['warnings'].append(f"Item {i}: Missing 'question' field")
+                if 'sparql_wikidata' not in item and 'sparql_dbpedia18' not in item:
+                    validation_report['warnings'].append(f"Item {i}: Missing SPARQL query fields")
+            elif isinstance(loader, LCQuadDataLoader):
                 if 'question' not in item:
                     validation_report['warnings'].append(f"Item {i}: Missing 'question' field")
                 if 'sparql_query' not in item:

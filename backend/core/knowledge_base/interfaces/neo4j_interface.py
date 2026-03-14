@@ -75,6 +75,11 @@ class DatabaseInterface(ABC):
         pass
     
     @abstractmethod
+    async def get_nodes_by_ids(self, node_ids: List[str]) -> List[Node]:
+        """Get multiple nodes by their IDs."""
+        pass
+    
+    @abstractmethod
     async def update_node(self, node_id: str, properties: Dict[str, Any]) -> bool:
         """Update node properties."""
         pass
@@ -164,6 +169,65 @@ class Neo4jInterface(DatabaseInterface):
         self.database = database
         self.driver: Optional["AsyncDriver"] = None
         self._connected = False
+
+        # Configure Neo4j driver logging to compress verbose notifications
+        self._configure_driver_logging()
+
+    def _configure_driver_logging(self):
+        """Configure logging filter to compress verbose Neo4j driver notifications."""
+        
+        class NotificationFilter(logging.Filter):
+            def filter(self, record):
+                msg = str(record.msg)
+                if "Received notification from DBMS server" in msg:
+                    # Extract key parts to compress
+                    try:
+                        # Extract description
+                        if "status_description=" in msg:
+                            desc_start = msg.find("status_description='") + 20
+                            desc_end = msg.find("',", desc_start)
+                            description = msg[desc_start:desc_end]
+                        else:
+                            description = "Neo4j Notification"
+                            
+                        # Extract usage/query snippet if possible
+                        query_marker = "for query: \""
+                        if query_marker in msg:
+                            q_start = msg.find(query_marker) + len(query_marker)
+                            q_end = msg.find("\"", q_start)
+                            query = msg[q_start:q_end]
+                            # Truncate query
+                            if len(query) > 50:
+                                query = query[:47] + "..."
+                        else:
+                            query = "test query"
+                            
+                        # update record message
+                        record.msg = f"[Neo4j Driver] {description} (Query: \"{query}\")"
+                        # clear args to prevent formatting error since we removed placeholders
+                        record.args = ()
+                    except:
+                        # Fallback if parsing fails
+                        record.msg = "[Neo4j Driver] Notification received (compressed)"
+                        record.args = ()
+                return True
+
+        # Apply to main neo4j logger
+        neo4j_logger = logging.getLogger("neo4j")
+        # Ensure we don't duplicate filters
+        if not any(isinstance(f, NotificationFilter) for f in neo4j_logger.filters):
+            neo4j_logger.addFilter(NotificationFilter())
+            
+        # PROACTIVE: Apply to all existing neo4j sub-loggers
+        try:
+            for name in logging.Logger.manager.loggerDict:
+                if name.startswith("neo4j"):
+                    logger = logging.getLogger(name)
+                    if not any(isinstance(f, NotificationFilter) for f in logger.filters):
+                        logger.addFilter(NotificationFilter())
+        except Exception as e:
+            # Fallback if loggerDict is inaccessible
+            print(f"Error configuring Neo4j loggers: {e}")
         
     async def connect(self) -> None:
         """Connect to Neo4j database."""
@@ -332,6 +396,34 @@ class Neo4jInterface(DatabaseInterface):
                 properties=node_data
             )
         return None
+
+    async def get_nodes_by_ids(self, node_ids: List[str]) -> List[Node]:
+        """Get multiple nodes by their IDs."""
+        if not node_ids:
+            return []
+            
+        query = """
+        MATCH (n)
+        WHERE n.id IN $node_ids
+        RETURN n, labels(n) as labels
+        """
+        
+        result = await self.execute_query(query, {'node_ids': node_ids})
+        nodes = []
+        for record in result:
+            node_data = dict(record['n'])
+            labels = record.get('labels') or []
+            node_id_val = node_data.get('id')
+            if not node_id_val:
+                continue
+            nodes.append(Node(
+                node_id=node_id_val,
+                node_type=next((l for l in labels if l != 'Entity'), 'Entity'),
+                label=node_data.get('label', ''),
+                description=node_data.get('description', ''),
+                properties=node_data
+            ))
+        return nodes
     
     async def update_node(self, node_id: str, properties: Dict[str, Any]) -> bool:
         """Update node properties."""

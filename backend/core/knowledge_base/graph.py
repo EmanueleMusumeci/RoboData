@@ -11,7 +11,7 @@ import logging
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-from backend.settings import settings_manager
+from settings import settings_manager
 from .interfaces.neo4j_interface import Neo4jInterface, DatabaseInterface
 from .schema import Node, Edge, Graph
 
@@ -70,6 +70,35 @@ class KnowledgeGraph:
                 logger.warning(f"Could not clear graph database: {e}")
                 # Continue anyway - this is not a fatal error
     
+    async def create_snapshot(self) -> Any:
+        """
+        Create a snapshot of the current graph state.
+        This is a deep copy of all nodes and edges.
+        """
+        return await self.get_whole_graph()
+
+    async def restore_snapshot(self, snapshot: Graph) -> None:
+        """
+        Restore the graph to a previous snapshot state.
+        WARNING: This clears the current graph and re-inserts the snapshot.
+        TODO: Implement advanced reachability check. Do not remove entities/edges if they are reachable via other paths (unless inverse refs).
+        """
+        if not await self.is_connected():
+             raise RuntimeError("Graph database not connected")
+        
+        # 1. Clear current graph
+        await self.clear_graph()
+        
+        # 2. Re-insert nodes
+        for node in snapshot.nodes:
+            await self.add_entity(node)
+            
+        # 3. Re-insert edges
+        for edge in snapshot.edges:
+            await self.add_relationship(edge)
+            
+        logger.info(f"Restored graph snapshot with {len(snapshot.nodes)} nodes and {len(snapshot.edges)} edges")
+
     async def disconnect(self) -> None:
         """Disconnect from the graph database."""
         await self.db.close()
@@ -123,6 +152,21 @@ class KnowledgeGraph:
             raise RuntimeError("Graph database not connected")
         
         return await self.db.get_node_by_id(entity_id)
+    
+    async def get_entities_by_ids(self, entity_ids: List[str]) -> List[Node]:
+        """
+        Batch fetch entities by their IDs.
+        
+        Args:
+            entity_ids: List of entity IDs
+            
+        Returns:
+            List of matching Node objects
+        """
+        if not await self.is_connected():
+            raise RuntimeError("Graph database not connected")
+        
+        return await self.db.get_nodes_by_ids(entity_ids)
     
     async def update_entity(self, entity_id: str, properties: Dict[str, Any]) -> bool:
         """
@@ -407,6 +451,23 @@ class KnowledgeGraph:
                         })
         
         return triples if triples else None
+
+    async def to_prompt_format(self) -> str:
+        """Get highly concise graph representation for LLM prompts."""
+        graph_data = await self.get_whole_graph()
+        if not graph_data or not graph_data.nodes:
+            return "Empty Graph"
+            
+        lines = ["Local Graph:"]
+        for node in graph_data.nodes:
+            label = node.label or node.id
+            desc = f" ({node.description})" if node.description else ""
+            lines.append(f"({node.id}: {label}{desc})")
+            
+        for edge in graph_data.edges:
+            lines.append(f"{edge.source_id} -[{edge.type}]-> {edge.target_id}")
+            
+        return " | ".join(lines)
 
     async def to_readable_format(self) -> Optional[str]:
         """

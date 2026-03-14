@@ -8,6 +8,8 @@ class WikidataStatement(BaseModel):
     datatype: str
     is_entity_ref: bool = False  # True if value is an entity/property ID, False for literals
     entity_type: Optional[str] = None  # "item", "property", or None for literals
+    qualifiers: Dict[str, Any] = {} # Property ID -> list of values
+    rank: str = "normal" # "preferred", "normal", "deprecated"
 
 class WikidataEntity(BaseModel):
     """High-level Wikidata entity representation optimized for LLM function calling."""
@@ -154,12 +156,28 @@ def convert_api_entity_to_model(api_data: Dict[str, Any]) -> WikidataEntity:
                     value = datavalue_value
 
             if value is not None:
+                # Extract qualifiers
+                qualifiers = {}
+                raw_qualifiers = claim_data.get("qualifiers", {})
+                for q_id, q_list in raw_qualifiers.items():
+                    qualifiers[q_id] = []
+                    for q_item in q_list:
+                        q_datavalue = q_item.get("datavalue")
+                        if q_datavalue:
+                            q_val = q_datavalue.get("value")
+                            if q_datavalue.get("type") == "wikibase-entityid" and isinstance(q_val, dict):
+                                qualifiers[q_id].append(q_val.get("id"))
+                            else:
+                                qualifiers[q_id].append(q_val)
+
                 statement = WikidataStatement(
                     property_id=prop_id,
                     value=value,
                     datatype=datatype,
                     is_entity_ref=is_entity_ref,
-                    entity_type=entity_type
+                    entity_type=entity_type,
+                    qualifiers=qualifiers,
+                    rank=claim_data.get("rank", "normal")
                 )
                 statements[prop_id].append(statement)
     

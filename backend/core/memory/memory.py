@@ -40,6 +40,11 @@ class Memory(ABC):
     def read(self, max_characters: Optional[int] = None) -> str:
         """Read from memory, newest to oldest, up to max_characters."""
         pass
+        
+    @abstractmethod
+    def read_planner_view(self, max_items: int = 20) -> str:
+        """Read a concise summary of executed actions for planning."""
+        pass
     
     @abstractmethod
     def clear(self) -> None:
@@ -69,7 +74,7 @@ class SimpleMemory(Memory):
         self._memory = deque(maxlen=max_slots)
     
     def _summarize_long_entry(self, content: str, role: str) -> MemoryEntry:
-        """Summarize entries longer than 2000 characters.
+        """Summarize entries longer than 12000 characters.
         
         Args:
             content: Original content to summarize
@@ -78,7 +83,8 @@ class SimpleMemory(Memory):
         Returns:
             MemoryEntry with summarized content if needed
         """
-        if len(content) <= 2000:
+        # Increased limit from 2000 to 12000 to allow detailed tool outputs
+        if len(content) <= 12000:
             return MemoryEntry(content, role)
         
         # For SimpleMemory, use a basic summarization approach
@@ -86,25 +92,25 @@ class SimpleMemory(Memory):
         important_lines = []
         
         # Keep first few lines (context)
-        important_lines.extend(lines[:5])
+        important_lines.extend(lines[:20])  # Increased from 5
         
         # Keep lines with key indicators
-        for line in lines[5:]:
+        for line in lines[20:]:
             if any(keyword in line.lower() for keyword in 
                    ['error', 'failed', 'success', 'found', 'q', 'p', 'entity', 'property']):
                 important_lines.append(line)
-                if len(important_lines) >= 15:  # Limit for SimpleMemory
+                if len(important_lines) >= 100:  # Increased from 15
                     break
         
         # Keep last few lines
         if len(lines) > len(important_lines):
-            important_lines.extend(lines[-3:])
+            important_lines.extend(lines[-5:])  # Increased from 3
         
         summarized_content = '\n'.join(important_lines)
         
         # If still too long, truncate
-        if len(summarized_content) > 1800:
-            summarized_content = summarized_content[:1800] + "..."
+        if len(summarized_content) > 10000:  # Increased from 1800
+            summarized_content = summarized_content[:10000] + "..."
         
         final_content = f"[SUMMARIZED - Original: {len(content)} chars] {summarized_content}"
         return MemoryEntry(final_content, role)
@@ -156,6 +162,47 @@ class SimpleMemory(Memory):
             total_chars += item_length
         
         return "\n".join(result)
+        
+    def read_planner_view(self, max_items: int = 20) -> str:
+        """Read a concise summary of executed actions for planning.
+        
+        Extracts Tool Executions and Results, preserving up to 500 chars/5 lines of context.
+        """
+        planner_history = []
+        entries = list(self._memory) # Oldest first
+        
+        for entry in entries[-max_items:]:
+            content = entry.content
+            if "Tool" in content and "executed" in content:
+                # Extract tool name and basic result
+                lines = content.split('\n')
+                header = lines[0] # Usually has tool arguments
+                
+                # Find result part
+                result_lines = []
+                found_result = False
+                for line in lines:
+                    if "Result:" in line or "result:" in line or "Output:" in line:
+                        found_result = True
+                    
+                    if found_result:
+                        result_lines.append(line)
+                        if len(result_lines) >= 5: # Keep up to 5 lines of result
+                            break
+                
+                if found_result:
+                    result_text = "\n".join(result_lines)
+                    if len(result_text) > 500:
+                        result_text = result_text[:500] + "..."
+                else:
+                    result_text = "Result: [Hidden/Not Found]"
+                
+                planner_history.append(f"{header[:100]}...\n{result_text}")
+            
+            elif "Plan" in content or "Intent" in content:
+                 planner_history.append(f"[Plan] {content[:100]}...")
+                 
+        return "\n".join(planner_history) if planner_history else "No previous actions."
     
     def clear(self) -> None:
         """Clear all memory content."""
@@ -307,7 +354,7 @@ class SummaryMemory(Memory):
         return summary_content
 
     def _summarize_long_entry(self, content: str, role: str) -> MemoryEntry:
-        """Summarize entries longer than 2000 characters.
+        """Summarize entries longer than 12000 characters.
         
         Args:
             content: Original content to summarize
@@ -316,7 +363,7 @@ class SummaryMemory(Memory):
         Returns:
             MemoryEntry with summarized content
         """
-        if len(content) <= 2000:
+        if len(content) <= 12000:
             return MemoryEntry(content, role)
         
         # Extract key information from the long entry
@@ -328,25 +375,25 @@ class SummaryMemory(Memory):
         important_lines = []
         
         # Keep first few lines (usually contain context)
-        important_lines.extend(lines[:3])
+        important_lines.extend(lines[:20])  # Increased from 3
         
         # Keep lines with entities, properties, or error indicators
-        for line in lines[3:]:
+        for line in lines[20:]:
             if any(keyword in line.lower() for keyword in 
                    ['error', 'failed', 'success', 'found', 'entity', 'property', 'q', 'p']):
                 important_lines.append(line)
-                if len(important_lines) >= 10:  # Limit to prevent too long summaries
+                if len(important_lines) >= 100:  # Increased from 10
                     break
         
         # Keep last few lines (usually contain conclusions)
         if len(lines) > len(important_lines):
-            important_lines.extend(lines[-2:])
+            important_lines.extend(lines[-3:])  # Increased from 2
         
         summarized_content = '\n'.join(important_lines)
         
-        # If still too long, truncate to 1500 chars to leave room for metadata
-        if len(summarized_content) > 1500:
-            summarized_content = summarized_content[:1500] + "..."
+        # If still too long, truncate
+        if len(summarized_content) > 10000:  # Increased from 1500
+            summarized_content = summarized_content[:10000] + "..."
         
         # Add metadata
         metadata = []
@@ -585,6 +632,28 @@ class SummaryMemory(Memory):
             if entry.role == "LLM_Agent":
                 return entry.content
         return None
+
+    def read_planner_view(self, max_items: int = 20) -> str:
+        """Delegate to simple memory logic (reusing implementation pattern or inherit).
+        For now, just using read() truncated as fallback since SummaryMemory is complex.
+        """
+        # Re-use the logic from SimpleMemory conceptually
+        planner_history = []
+        entries = list(self._memory)
+        
+        for entry in entries[-max_items:]:
+            content = entry.content
+            if "Tool" in content and "executed" in content:
+                lines = content.split('\n')
+                header = lines[0]
+                result_part = "Result: [Hidden]"
+                for line in lines:
+                     if "Result:" in line:
+                         result_part = line[:200] + "..." if len(line) > 200 else line
+                         break
+                planner_history.append(f"{header[:100]}... | {result_part}")
+        
+        return "\n".join(planner_history) if planner_history else "No previous actions."
 
     def get_recent(self, count: int) -> List[MemoryEntry]:
         """Get the most recent N entries."""

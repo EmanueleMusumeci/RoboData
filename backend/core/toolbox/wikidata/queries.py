@@ -6,6 +6,10 @@ import sys
 import os
 from ..toolbox import Tool, ToolDefinition, ToolParameter
 import requests
+from ...utils.throttling import GlobalThrottler
+
+# Dedicated SPARQL throttler (more conservative)
+sparql_throttler = GlobalThrottler.get("sparql", min_delay=0.2)
 
 class SPARQLQueryTool(Tool):
     """Tool for executing SPARQL queries on Wikidata."""
@@ -13,12 +17,7 @@ class SPARQLQueryTool(Tool):
     def __init__(self):
         super().__init__(
             name="sparql_query",
-            description="Execute SPARQL queries on Wikidata, where SPARQL is a query language for databases, able to retrieve and manipulate data stored in Resource Description Framework (RDF) format." \
-            "This tool should be preferred if we wish to retrieve sets of data with a common property. It is generally faster than the other tools, as it can retrieve multiple data in a single query." \
-            "Be careful when using the LIMIT operator: the higher the number of results, the better for you." \
-            "USEFUL FOR: retrieving structured data from Wikidata, such as entities, properties, and relationships." \
-            "Retrieving data with complex relationships, such as subclasses, superclasses, instances, and properties of entities or even property chains." \
-            "Retrievin data with specific conditions, such as entities or properties with a certain property value or instances of a class." \
+            description="Execute arbitrary SPARQL queries on Wikidata. Efficient for retrieving sets of data with common properties or complex chains."
         )
         self.endpoint = "https://query.wikidata.org/sparql"
         self.query_limits = {}
@@ -77,13 +76,18 @@ class SPARQLQueryTool(Tool):
         }
         result: Dict[str, Any] = {}
         try:
-            import requests
-            response = requests.get(
-                self.endpoint,
-                params={'query': query},
-                headers=headers,
-                timeout=timeout
-            )
+            await sparql_throttler.throttle()
+            loop = asyncio.get_event_loop()
+            
+            def make_request():
+                return requests.get(
+                    self.endpoint,
+                    params={'query': query},
+                    headers=headers,
+                    timeout=timeout
+                )
+            
+            response = await loop.run_in_executor(None, make_request)
             if response.status_code == 200:
                 data = response.json()
                 # Add metadata for better formatting

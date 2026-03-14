@@ -12,8 +12,7 @@ sys.path.insert(0, str(backend_dir))
 
 from settings import settings_manager
 from utils import (
-    create_multi_stage_orchestrator,
-    create_hil_orchestrator,
+    create_orchestrator,
     save_orchestrator_results,
     validate_environment,
     generate_experiment_id
@@ -58,35 +57,61 @@ def load_experiment_config(config_path: str) -> Dict[str, Any]:
     return config
 
 
-async def run_multi_stage_orchestrator(config: Dict[str, Any], query: str, enable_question_decomposition: bool = False, enable_metacognition: bool = False) -> Dict[str, Any]:
-    """Run the multi-stage orchestrator with the given configuration and query."""
+async def run_orchestrator(
+    config: Dict[str, Any], 
+    query: str, 
+    orchestrator_type: str = "multi_stage",
+    enable_question_decomposition: bool = False, 
+    enable_metacognition: bool = False
+) -> Dict[str, Any]:
+    """Run the specified orchestrator with the given configuration and query."""
     
     # Generate experiment ID using query
-    experiment_id = config.get("experiment_id") or generate_experiment_id(query)
+    experiment_id = config.get("experiment_id") or generate_experiment_id(query, orchestrator_type)
     
-    # Create orchestrator
-    orchestrator = await create_multi_stage_orchestrator(config, experiment_id, enable_question_decomposition, enable_metacognition, query)
+    # Initialize logger with experiment ID as early as possible
+    from core.logging import setup_logger
+    setup_logger(experiment_id=experiment_id)
+    
+    # Create orchestrator using the generic factory
+    orchestrator = await create_orchestrator(
+        orchestrator_type, config, experiment_id, enable_question_decomposition, enable_metacognition, query
+    )
     
     # Process the query
-    print(f"🤖 Processing query: {query}")
+    print(f"🤖 [{orchestrator_type.upper()}] Processing query: {query}")
+    
+    # Ensure graph connection if orchestrator has one
+    if hasattr(orchestrator, 'knowledge_graph') and orchestrator.knowledge_graph:
+        if not await orchestrator.knowledge_graph.is_connected():
+            await orchestrator.knowledge_graph.connect()
+            
     result = await orchestrator.process_user_query(query)
     
-    # Log results
-    log_debug(f"Answer: {result['answer']}")
-    log_debug(f"Attempts: {result['attempts']}")
-    log_debug(f"Turns taken: {result['turns_taken']} / {result['max_turns'] if result['max_turns'] > 0 else 'unlimited'}")
+    # Add orchestrator type to result if not present
+    if "orchestrator_type" not in result:
+        result["orchestrator_type"] = orchestrator_type
     
-    # Save results to files after orchestrator execution (if enabled)
-    if config.get("output", {}).get("save_results", True):
-        await save_orchestrator_results(result, experiment_id, query, orchestrator.knowledge_graph)
-    else:
-        print("ℹ️  Skipping result saving (disabled)")
+    # Log results
+    log_debug(f"Answer: {result.get('answer', 'No answer')}")
+    log_debug(f"Turns taken: {result.get('turns_taken', 0)}")
+    
+    # Save results to files after orchestrator execution
+    # Default to a mock KG if the orchestrator doesn't have one
+    kg = getattr(orchestrator, 'knowledge_graph', None)
+    await save_orchestrator_results(result, experiment_id, query, kg)
     
     return result
 
 
-async def run_multiple_queries(config: Dict[str, Any], queries: list, enable_question_decomposition: bool = False, enable_metacognition: bool = False) -> Dict[str, Any]:
-    """Run multiple queries sequentially using the multi-stage orchestrator."""
+async def run_multiple_queries(
+    config: Dict[str, Any], 
+    queries: list, 
+    orchestrator_type: str = "multi_stage",
+    enable_question_decomposition: bool = False, 
+    enable_metacognition: bool = False
+) -> Dict[str, Any]:
+    """Run multiple queries sequentially using the specified orchestrator."""
     
     if not queries:
         raise ValueError("No queries provided")
@@ -97,7 +122,7 @@ async def run_multiple_queries(config: Dict[str, Any], queries: list, enable_que
     total_local_explorations = 0
     all_failures = []
     
-    print(f"🔄 Processing {len(queries)} queries...")
+    print(f"🔄 Processing {len(queries)} queries with {orchestrator_type}...")
     
     for i, query in enumerate(queries, 1):
         print(f"\n{'='*60}")
@@ -105,19 +130,25 @@ async def run_multiple_queries(config: Dict[str, Any], queries: list, enable_que
         print(f"{'='*60}")
         
         try:
-            result = await run_multi_stage_orchestrator(config, query, enable_question_decomposition, enable_metacognition)
+            result = await run_orchestrator(config, query, orchestrator_type, enable_question_decomposition, enable_metacognition)
             
-            # Aggregate statistics
-            total_turns += result['turns_taken']
-            total_remote_explorations += result['attempts']['remote_explorations']
-            total_local_explorations += result['attempts']['local_explorations']
-            all_failures.extend(result['attempts']['failures'])
+            # Aggregate statistics (handle varying result formats)
+            turns = result.get('turns_taken', result.get('metadata', {}).get('turns', 0))
+            attempts = result.get('attempts', {})
+            remote_expl = attempts.get('remote_explorations', 0)
+            local_expl = attempts.get('local_explorations', 0)
+            failures = attempts.get('failures', [])
+            
+            total_turns += turns
+            total_remote_explorations += remote_expl
+            total_local_explorations += local_expl
+            all_failures.extend(failures)
             
             results.append({
                 'query': query,
                 'answer': result['answer'],
-                'turns_taken': result['turns_taken'],
-                'attempts': result['attempts'],
+                'turns_taken': turns,
+                'attempts': attempts,
                 'sub_questions': result.get('sub_questions', [])
             })
             
@@ -125,6 +156,8 @@ async def run_multiple_queries(config: Dict[str, Any], queries: list, enable_que
             
         except Exception as e:
             print(f"❌ Query {i} failed: {e}")
+            import traceback
+            traceback.print_exc()
             results.append({
                 'query': query,
                 'answer': f"Error: {str(e)}",
@@ -153,6 +186,85 @@ async def run_multiple_queries(config: Dict[str, Any], queries: list, enable_que
     return aggregate_result
 
 
+async def run_benchmark(config: Dict[str, Any]) -> None:
+    """Run the benchmark mode comparing multiple pipelines and models."""
+    benchmark_config = config.get("benchmark", {})
+    pipelines = benchmark_config.get("pipelines", ["multi_stage", "pee", "codeact"])
+    models = benchmark_config.get("models", [config.get("orchestrator", {}).get("model", "gpt-4o")])
+    queries = config.get("queries", [])
+    
+    if not queries:
+        print("❌ Benchmark Error: No queries provided for evaluation.")
+        return
+        
+    print(f"\n{'#'*60}")
+    print(f"🚀 STARTING BENCHMARK MODE")
+    print(f"Pipelines: {', '.join(pipelines)}")
+    print(f"Models: {', '.join(models)}")
+    print(f"Queries: {len(queries)}")
+    print(f"{'#'*60}\n")
+    
+    benchmark_results = []
+    
+    for pipeline in pipelines:
+        for model in models:
+            print(f"\n>>> Evaluating Pipeline: {pipeline} | Model: {model}")
+            
+            # Create a localized config for this run
+            local_config = config.copy()
+            if "orchestrator" not in local_config:
+                local_config["orchestrator"] = {}
+            local_config["orchestrator"]["model"] = model
+            
+            start_benchmark_time = datetime.now()
+            
+            try:
+                agg_result = await run_multiple_queries(
+                    local_config, 
+                    queries, 
+                    orchestrator_type=pipeline,
+                    enable_question_decomposition=config.get("orchestrator", {}).get("enable_question_decomposition", False),
+                    enable_metacognition=config.get("orchestrator", {}).get("enable_metacognition", False)
+                )
+                
+                end_benchmark_time = datetime.now()
+                duration = (end_benchmark_time - start_benchmark_time).total_seconds()
+                
+                benchmark_results.append({
+                    "pipeline": pipeline,
+                    "model": model,
+                    "success_rate": agg_result["successful_queries"] / agg_result["total_queries"],
+                    "avg_turns": agg_result["avg_turns_per_query"],
+                    "total_duration": duration,
+                    "avg_duration": duration / len(queries)
+                })
+                
+            except Exception as e:
+                print(f"❌ Benchmark failed for {pipeline}/{model}: {e}")
+                
+    # Display Benchmark Summary Table
+    print("\n" + "="*80)
+    print(f"{'PIPELINE':<15} | {'MODEL':<15} | {'SUCCESS %':<10} | {'AVG TURNS':<10} | {'AVG TIME (s)':<12}")
+    print("-" * 80)
+    for res in benchmark_results:
+        print(f"{res['pipeline']:<15} | {res['model']:<15} | {res['success_rate']*100:>8.1f}% | {res['avg_turns']:>10.1f} | {res['avg_duration']:>12.1f}")
+    print("="*80 + "\n")
+    
+    # Save benchmark results to CSV
+    benchmark_file = Path("experiments") / f"benchmark_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    benchmark_file.parent.mkdir(parents=True, exist_ok=True)
+    
+    import csv
+    with open(benchmark_file, 'w', newline='') as csvfile:
+        fieldnames = ['pipeline', 'model', 'success_rate', 'avg_turns', 'total_duration', 'avg_duration']
+        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+        writer.writeheader()
+        for res in benchmark_results:
+            writer.writerow(res)
+            
+    print(f"✅ Benchmark summary saved to: {benchmark_file}")
+
+
 async def run_interactive_mode(config: Dict[str, Any], use_experimental_gui: bool = False, enable_question_decomposition: bool = False, enable_metacognition: bool = False) -> None:
     """Run the HIL orchestrator in interactive mode."""
     
@@ -163,15 +275,26 @@ async def run_interactive_mode(config: Dict[str, Any], use_experimental_gui: boo
     # Generate experiment ID
     experiment_id = config.get("experiment_id") or f"interactive_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     
-    print("Creating orchestrator for simple interactive mode...")
+    # Initialize logger with experiment ID as early as possible
+    from core.logging import setup_logger
+    setup_logger(experiment_id=experiment_id)
     
     try:
-        # Create regular MultiStage orchestrator for simple mode
-        orchestrator = await create_multi_stage_orchestrator(config, experiment_id, enable_question_decomposition, enable_metacognition)
+        # Create orchestrator using factory
+        orchestrator = await create_orchestrator(
+            orchestrator_type="hil" if not use_experimental_gui else "multi_stage", 
+            config=config, 
+            experiment_id=experiment_id, 
+            enable_question_decomposition=enable_question_decomposition, 
+            enable_metacognition=enable_metacognition
+        )
         
         # Import and run simple interactive interface
-        from gui.simple_interactive import run_simple_interactive_session
-        await run_simple_interactive_session(orchestrator, config)
+        if isinstance(orchestrator, HILOrchestrator):
+            from gui.simple_interactive import run_simple_interactive_session
+            await run_simple_interactive_session(orchestrator, config)
+        else:
+            print("Experimental GUI currently only supports MultiStageOrchestrator")
         
         print("Interactive session completed successfully")
         
@@ -203,9 +326,15 @@ def parse_arguments():
     parser.add_argument(
         "-o", "--orchestrator",
         type=str,
-        default="multi_stage",
-        choices=["multi_stage"],
-        help="Orchestrator type to use (default: multi_stage)"
+        default=None, # Will be determined from config if not specified
+        choices=["multi_stage", "pee", "codeact", "hil"],
+        help="Orchestrator type to use (default: from config or multi_stage)"
+    )
+    
+    parser.add_argument(
+        "--benchmark",
+        action="store_true",
+        help="Run in benchmark mode comparing different pipelines"
     )
     
     parser.add_argument(
@@ -361,41 +490,45 @@ async def main():
             print(f"   Dataset info: {metadata}")
             return
         
-        # Run orchestrator
-        if args.orchestrator == "multi_stage":
-            # Use command-line argument, or fall back to config setting
-            enable_decomposition = args.enable_question_decomposition or config.get("orchestrator", {}).get("enable_question_decomposition", False)
-            enable_metacognition = args.enable_metacognition or config.get("orchestrator", {}).get("enable_metacognition", False)
-            
-            if len(queries) == 1:
-                # Process single query (from command line or single item in config)
-                result = await run_multi_stage_orchestrator(config, queries[0], enable_decomposition, enable_metacognition)
-                # Keep original result for visualization info
-                original_result = result.copy()
-                # Convert single result to multiple queries format for consistent handling
-                result = {
-                    'queries': queries,
-                    'results': [{
-                        'query': queries[0],
-                        'answer': result['answer'],
-                        'turns_taken': result['turns_taken'],
-                        'attempts': result['attempts'],
-                        'sub_questions': result.get('sub_questions', [])
-                    }],
-                    'total_queries': 1,
-                    'successful_queries': 1 if not result['answer'].startswith('Error:') else 0,
-                    'failed_queries': 1 if result['answer'].startswith('Error:') else 0,
-                    'total_turns': result['turns_taken'],
-                    'avg_turns_per_query': result['turns_taken'],
-                    'attempts': result['attempts'],
-                    'original_result': original_result  # Keep for visualization info
-                }
-            else:
-                # Process multiple queries
-                result = await run_multiple_queries(config, queries, enable_decomposition, enable_metacognition)
-        else:
-            print(f"❌ Unsupported orchestrator: {args.orchestrator}")
+        # Check benchmark mode
+        if args.benchmark or config.get("benchmark_mode", False):
+            await run_benchmark(config)
             return
+
+        # Determine orchestrator type
+        orchestrator_type = args.orchestrator or config.get("orchestrator_type") or config.get("orchestrator", {}).get("type", "multi_stage")
+        
+        # Run orchestrator
+        # Use command-line argument, or fall back to config setting
+        enable_decomposition = args.enable_question_decomposition or config.get("orchestrator", {}).get("enable_question_decomposition", False)
+        enable_metacognition = args.enable_metacognition or config.get("orchestrator", {}).get("enable_metacognition", False)
+        
+        if len(queries) == 1:
+            # Process single query (from command line or single item in config)
+            result = await run_orchestrator(config, queries[0], orchestrator_type, enable_decomposition, enable_metacognition)
+            # Keep original result for visualization info
+            original_result = result.copy()
+            # Convert single result to multiple queries format for consistent handling
+            result = {
+                'queries': queries,
+                'results': [{
+                    'query': queries[0],
+                    'answer': result['answer'],
+                    'turns_taken': result.get('turns_taken', result.get('metadata', {}).get('turns', 0)),
+                    'attempts': result.get('attempts', {'remote_explorations': 0, 'local_explorations': 0, 'failures': []}),
+                    'sub_questions': result.get('sub_questions', [])
+                }],
+                'total_queries': 1,
+                'successful_queries': 1 if not result['answer'].startswith('Error:') else 0,
+                'failed_queries': 1 if result['answer'].startswith('Error:') else 0,
+                'total_turns': result.get('turns_taken', result.get('metadata', {}).get('turns', 0)),
+                'avg_turns_per_query': result.get('turns_taken', result.get('metadata', {}).get('turns', 0)),
+                'attempts': result.get('attempts', {'remote_explorations': 0, 'local_explorations': 0, 'failures': []}),
+                'original_result': original_result  # Keep for visualization info
+            }
+        else:
+            # Process multiple queries
+            result = await run_multiple_queries(config, queries, orchestrator_type, enable_decomposition, enable_metacognition)
         
         # Display final results
         print("\n" + "="*60)

@@ -3,6 +3,32 @@ from typing import Dict, Any, List, Optional
 import asyncio
 import aiohttp
 import pprint
+from sentence_transformers import SentenceTransformer
+from sklearn.metrics.pairwise import cosine_similarity
+import numpy as np
+from ...utils.throttling import GlobalThrottler
+
+# Global Wikidata throttler
+wikidata_throttler = GlobalThrottler.get("wikidata", min_delay=0.1)
+
+# Ensure cache directory exists and is writable
+import os
+os.environ['HF_HOME'] = "/DATA/RoboData/cache/huggingface"
+os.makedirs(os.environ['HF_HOME'], exist_ok=True)
+
+# Global model instance (lazy loaded)
+_embedding_model = None
+
+def get_embedding_model():
+    global _embedding_model
+    if _embedding_model is None:
+        try:
+            # Use a lightweight, high-performance model
+            _embedding_model = SentenceTransformer('all-MiniLM-L6-v2', cache_folder=os.environ['HF_HOME'])
+        except Exception as e:
+            print(f"Warning: Failed to load embedding model: {e}")
+            return None
+    return _embedding_model
 
 #TODO: Improve modeling of entity and property data structures, for now they're just dicts (with filtered values)
 
@@ -11,6 +37,12 @@ class WikidataRestAPI:
     
     def __init__(self):
         self.client = Client()
+        self.model = None
+        
+    def _get_embedding_model(self):
+        if self.model is None:
+            self.model = get_embedding_model()
+        return self.model
     
     def _process_claims(self, raw_claims: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         """Process raw claims into a structured format with datavalue ids as keys."""
@@ -46,31 +78,66 @@ class WikidataRestAPI:
                 }
         
         return processed_claims
+
+    def _process_raw_entity(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Process raw API data for an entity."""
+        eid = data.get('id', '')
+        labels = {lang: label["value"] for lang, label in data.get("labels", {}).items()}
+        descriptions = {lang: desc["value"] for lang, desc in data.get("descriptions", {}).items()}
+        aliases = {lang: [alias["value"] for alias in v_aliases] for lang, v_aliases in data.get("aliases", {}).items()}
+        
+        statements = self._process_claims(data.get('claims', {}))
+        
+        return {
+            'id': eid,
+            'labels': labels,
+            'descriptions': descriptions,
+            'aliases': aliases,
+            'statements': statements,
+            'pageid': data.get("pageid", 0),
+            'sitelinks': data.get("sitelinks", {}),
+            'link': f"https://www.wikidata.org/wiki/{eid}"
+        }
         
     async def get_entity(self, entity_id: str) -> Dict[str, Any]:
         """Get entity data."""
         try:
+            await wikidata_throttler.throttle()
             loop = asyncio.get_event_loop()
             entity = await loop.run_in_executor(None, self.client.get, entity_id, True)
-            
-            labels = {lang: label["value"] for lang, label in entity.data["labels"].items()}
-            descriptions = {lang: desc["value"] for lang, desc in entity.data["descriptions"].items()}
-            aliases = {lang: [alias["value"] for alias in aliases] for lang, aliases in entity.data["aliases"].items()}
-            
-            statements = self._process_claims(entity.data.get('claims', {}))
-            
-            return {
-                'id': entity.id,
-                'labels': labels,
-                'descriptions': descriptions,
-                'aliases': aliases,
-                'statements': statements,
-                'pageid': entity.data["pageid"],
-                'sitelinks': entity.data["sitelinks"],
-                'link': f"https://www.wikidata.org/wiki/{entity.id}"
-            }
+            return self._process_raw_entity(entity.data)
         except Exception as e:
             raise ValueError(f"Failed to get entity {entity_id}: {str(e)}")
+
+    async def get_entities(self, entity_ids: List[str]) -> List[Dict[str, Any]]:
+        """Batch fetch multiple entities using the MediaWiki API."""
+        if not entity_ids:
+            return []
+        
+        results = []
+        headers = {'User-Agent': 'RoboData/1.0 (https://github.com/yourusername/RoboData; your@email.com)'}
+        
+        # Chunks of 50 (MediaWiki API limit)
+        for i in range(0, len(entity_ids), 50):
+            chunk = entity_ids[i:i+50]
+            ids_str = "|".join(chunk)
+            
+            params = {
+                'action': 'wbgetentities',
+                'ids': ids_str,
+                'format': 'json',
+                'languages': 'en'
+            }
+            
+            await wikidata_throttler.throttle()
+            async with aiohttp.ClientSession(headers=headers) as session:
+                async with session.get("https://www.wikidata.org/w/api.php", params=params) as response:
+                    data = await response.json()
+                    entities = data.get('entities', {})
+                    for eid, edata in entities.items():
+                        if 'missing' not in edata:
+                            results.append(self._process_raw_entity(edata))
+        return results
     
     async def get_entity_statements(self, entity_id: str, property_id: Optional[str] = None) -> Dict[str, Any]:
         """Get statements for an entity, optionally filtered by property."""
@@ -84,27 +151,197 @@ class WikidataRestAPI:
         return self._process_claims(raw_claims)
     
     async def search_entities(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
-        """Search entities using the REST API."""
+        """Search entities using the REST API with semantic reranking."""
         try:
-            async with aiohttp.ClientSession() as session:
+            # 1. Fetch a larger candidate pool (e.g., 50) using Query Relaxation
+            fetch_limit = 50
+            headers = {'User-Agent': 'RoboData/1.0 (https://github.com/yourusername/RoboData; your@email.com)'}
+            
+            candidates = []
+            search_attempts = [query]
+            
+            # Create relaxation attempts (remove last word incrementally)
+            words = query.split()
+            if len(words) > 1:
+                current_words = words
+                while len(current_words) > 1:
+                    current_words = current_words[:-1]
+                    search_attempts.append(" ".join(current_words))
+            
+            async with aiohttp.ClientSession(headers=headers) as session:
                 url = "https://www.wikidata.org/w/api.php"
-                params = {
-                    'action': 'wbsearchentities',
-                    'search': query,
-                    'language': 'en',
-                    'format': 'json',
-                    'limit': limit
-                }
                 
-                async with session.get(url, params=params) as response:
-                    data = await response.json()
-                    return data.get('search', [])
+                for attempt_query in search_attempts:
+                    try:
+                        params = {
+                            'action': 'wbsearchentities',
+                            'search': attempt_query,
+                            'language': 'en',
+                            'format': 'json',
+                            'limit': fetch_limit
+                        }
+                        
+                        await wikidata_throttler.throttle()
+                        async with session.get(url, params=params) as response:
+                            data = await response.json()
+                            results = data.get('search', [])
+                            if results:
+                                candidates = results
+                                # Debug print removed
+                                break # Stop if we found something
+                    except Exception as e:
+                         print(f"Warning: Search attempt '{attempt_query}' failed: {e}")
+                         
+            if not candidates:
+                return []
+                
+            # 2. Batch Fetch Entity Details (to get sitelinks count for popularity)
+            candidate_ids = [c['id'] for c in candidates if 'id' in c]
+            sitelinks_map = {}
+            descriptions_map = {}
+            
+            if candidate_ids:
+                try:
+                    # Wikidata API limits to 50 IDs per request, which matches our fetch_limit
+                    ids_str = "|".join(candidate_ids[:50])
+                    async with aiohttp.ClientSession(headers=headers) as session:
+                        url = "https://www.wikidata.org/w/api.php"
+                        params = {
+                            'action': 'wbgetentities',
+                            'ids': ids_str,
+                            'format': 'json',
+                            'props': 'sitelinks|descriptions|labels', # Fetch minimal needed props
+                            'languages': 'en'
+                        }
+                        
+                        await wikidata_throttler.throttle()
+                        async with session.get(url, params=params) as response:
+                            entity_data = await response.json()
+                            entities = entity_data.get('entities', {})
+                            
+                            for eid, data in entities.items():
+                                # Get sitelinks count
+                                sitelinks = data.get('sitelinks', {})
+                                sitelinks_map[eid] = len(sitelinks)
+                                
+                                # Use better description if available (sometimes search result desc is truncated/missing)
+                                if 'descriptions' in data and 'en' in data['descriptions']:
+                                    descriptions_map[eid] = data['descriptions']['en']['value']
+                except Exception as e:
+                     print(f"Warning: Failed to fetch batch entity details: {e}")
+
+            # 3. Semantic Reranking with Popularity Boost
+            try:
+                model = self._get_embedding_model()
+                
+                if model is None:
+                    # Fallback to simple popularity ranking without semantic filtering
+                    # This happens if sentence-transformers failed to load
+                    print("Warning: Semantic model not available, falling back to popularity ranking")
+                    
+                    if not candidates:
+                         return []
+                         
+                    # Simple popularity sort
+                    for c in candidates:
+                         eid = c.get('id')
+                         c['sitelinks'] = sitelinks_map.get(eid, 0)
+                         c['final_score'] = c['sitelinks']
+                         
+                    return sorted(candidates, key=lambda x: x['sitelinks'], reverse=True)[:limit]
+
+                candidate_texts = []
+                for c in candidates:
+                    eid = c.get('id')
+                    label = c.get('label', '')
+                    # Prefer detailed description from batch fetch, fallback to search result
+                    desc = descriptions_map.get(eid, c.get('description', ''))
+                    
+                    text = f"{label} (Description: {desc})" if desc else label
+                    candidate_texts.append(text)
+                    
+                    # Update candidate description for display clarity
+                    if eid in descriptions_map:
+                         c['description'] = descriptions_map[eid]
+                
+                # Compute embeddings
+                query_embedding = model.encode([query])
+                candidate_embeddings = model.encode(candidate_texts)
+                
+                # Compute Similarity
+                similarities = cosine_similarity(query_embedding, candidate_embeddings)[0]
+                
+                # Rank
+                ranked_indices = np.argsort(similarities)[::-1]
+                
+                # Hybrid Ranking with Dynamic Boost
+                final_scores = []
+                
+                # Determine "ambiguity" or "specificity" from the distribution of similarities
+                # If the top candidate is VERY unique (high sim, distinct from others), we trust it more.
+                # If many candidates are similar, we trust popularity.
+                
+                # Fix: Need to access similarities using the sorted indices
+                max_sim = float(similarities[ranked_indices[0]]) if len(similarities) > 0 else 0
+                
+                # GLOBAL DAMPING LOGIC
+                # If the best semantic match is very high (e.g. > 0.85), it implies the query is specific.
+                # In that case, we should suppress the influence of "popularity" (sitelinks) across the board.
+                # If max_sim is low (< 0.75), the query is ambiguous, so popularity should guide us.
+                
+                popularity_weight = 1.0
+                if max_sim > 0.8:
+                    # Linear decay: 1.0 at 0.8 -> 0.0 at 0.95
+                    popularity_weight = max(0.0, (0.95 - max_sim) / 0.15)
+                
+                # Minimum weight of 0.2 to keeps slightly favoring popular items in ties
+                popularity_weight = max(0.2, popularity_weight)
+                
+                for i, candidate in enumerate(candidates):
+                    semantic_score = float(similarities[i])
+                    eid = candidate.get('id')
+                    sitelinks_count = sitelinks_map.get(eid, 0)
+                    candidate['sitelinks'] = sitelinks_count
+                    
+                    # POPULARITY BOOST LOGIC
+                    # Base boost from sitelinks
+                    raw_boost_amount = (np.log10(sitelinks_count + 1) * 0.25)
+                    
+                    # Apply global damping to the boost amount
+                    final_boost = 1.0 + (raw_boost_amount * popularity_weight)
+                    
+                    popularity_boost = final_boost
+                    final_score = semantic_score * popularity_boost
+                    final_scores.append(final_score)
+                    
+                    candidate['semantic_score'] = semantic_score
+                    candidate['popularity_boost'] = popularity_boost
+                    candidate['final_score'] = final_score
+                    
+                    candidate['semantic_score'] = semantic_score
+                    candidate['popularity_boost'] = popularity_boost
+                    candidate['final_score'] = final_score
+
+                # Rank by Final Score
+                ranked_indices = np.argsort(final_scores)[::-1]
+                
+                top_results = []
+                for idx in ranked_indices[:limit]:
+                    top_results.append(candidates[idx])
+                    
+                return top_results
+
+            except Exception as e:
+                print(f"Semantic reranking failed: {e}")
+                return candidates[:limit]
+
         except Exception as e:
             raise ValueError(f"Failed to search entities: {str(e)}")
     
     async def get_property(self, property_id: str) -> Dict[str, Any]:
         """Get property information."""
         try:
+            await wikidata_throttler.throttle()
             loop = asyncio.get_event_loop()
             prop = await loop.run_in_executor(None, self.client.get, property_id, True)
             

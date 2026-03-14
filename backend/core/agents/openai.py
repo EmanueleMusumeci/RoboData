@@ -15,13 +15,24 @@ load_dotenv()
 class OpenAIAgent(BaseAgent):
     """OpenAI-based LLM agent with native tool calling support."""
     
-    def __init__(self, toolbox: Optional[Toolbox] = None, model: str = "gpt-4o"):
+    def __init__(self, toolbox: Optional[Toolbox] = None, model: str = "gpt-4o", 
+                 base_url: Optional[str] = None, api_key: Optional[str] = None):
         super().__init__(toolbox)
-        self.client = openai.AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+        
+        # Use provided API key or fall back to environment variable
+        final_api_key = api_key or os.getenv("OPENAI_API_KEY")
+        
+        # Create client with optional custom base_url (for Ollama, local models, etc.)
+        if base_url:
+            self.client = openai.AsyncOpenAI(api_key=final_api_key, base_url=base_url)
+        else:
+            self.client = openai.AsyncOpenAI(api_key=final_api_key)
+        
         self.model = model
 
-        
-        assert self.client.api_key is not None, "OpenAI API key not found. Check your environment variables."
+        # Only assert API key exists if using OpenAI (not Ollama)
+        if not base_url:
+            assert self.client.api_key is not None, "OpenAI API key not found. Check your environment variables."
     
     async def query_llm(self, messages: List[LLMMessage], tools: Optional[List[Dict]] = None, 
                         model: Optional[str] = None, **kwargs) -> LLMResponse:
@@ -36,7 +47,7 @@ class OpenAIAgent(BaseAgent):
         # Use the provided model or fall back to the agent's default model
         selected_model = model or self.model
 
-        if model=="gpt-5":
+        if str(selected_model).startswith("gpt-5") or str(selected_model).startswith("o1"):
             temperature = 1.0
         else:
             temperature = None
@@ -54,12 +65,18 @@ class OpenAIAgent(BaseAgent):
                 "model": selected_model,
                 "messages": openai_messages,
                 "temperature": temperature if temperature is not None else kwargs.get("temperature", 0.1),
-                "max_tokens": kwargs.get("max_tokens", None),
                 "top_p": kwargs.get("top_p", 1.0),
                 "frequency_penalty": kwargs.get("frequency_penalty", 0.0),
                 "presence_penalty": kwargs.get("presence_penalty", 0.0),
                 "stop": kwargs.get("stop", None)
             }
+            
+            # Handle max_tokens vs max_completion_tokens for reasoning models
+            max_tokens = kwargs.get("max_tokens", None)
+            if str(selected_model).startswith("gpt-5") or str(selected_model).startswith("o1"):
+                request_params["max_completion_tokens"] = max_tokens
+            else:
+                 request_params["max_tokens"] = max_tokens
             
             # Remove None values
             request_params = {k: v for k, v in request_params.items() if v is not None}

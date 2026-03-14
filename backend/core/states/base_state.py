@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Dict, List, Optional, Any, Callable
+from typing import Dict, List, Optional, Any, Callable, Awaitable
 from dataclasses import dataclass
 import logging
 
@@ -51,6 +51,17 @@ class StateContext(ABC):
     @abstractmethod
     def previous_state_name(self) -> str: ...
 
+    @property
+    def event_callback(self) -> Optional[Callable[[dict], Awaitable[None]]]:
+        return None
+
+    @property
+    def pre_commit_hook(self) -> Optional[Callable[[dict], Awaitable[bool]]]:
+        return None
+
+    def notify_external_change(self, summary: str) -> None:
+        pass
+
     @abstractmethod
     async def execute_tool(self, tool_name: str, arguments: Dict[str, Any], context_tag: str) -> str:
         """Execute a tool and return the result as a string."""
@@ -89,6 +100,12 @@ class State(ABC):
         Context can be used to inject dependencies into tools.
         """
         pass
+
+    async def _execute_single_tool(
+        self, context: StateContext, tool_name: str, refined_args: dict, phase: str
+    ) -> str:
+        """Execute one tool call during an atomic plan step. Override to intercept."""
+        return await context.execute_tool(tool_name, refined_args, context_tag=phase)
 
     async def _execute_atomic_plan(self, context: StateContext, plan: List[Dict], phase: str) -> str:
         """
@@ -217,7 +234,7 @@ class State(ABC):
                     
                     # 3. Execute Tool
                     try:
-                        result = await context.execute_tool(tool_name, refined_args, context_tag=phase)
+                        result = await self._execute_single_tool(context, tool_name, refined_args, phase)
                         context.log(f"    -> Tool execution completed. Result length: {len(str(result))}", level=10)
                     except BaseException as tool_error:
                         context.log(f"    -> CRITICAL TOOL FAILURE in {tool_name} (Attempt {attempt+1}): {tool_error}", level=30)

@@ -61,11 +61,11 @@ class PromptStructure:
         
         return messages
 
-def create_local_exploration_prompt(query_text: str, memory_context: str, local_graph_data: Optional[str] = None, last_llm_response: Optional[str] = None, last_stage_name: str = "Initial", next_step_tools: Optional[List] = None, local_exploration_results: Optional[List] = None) -> PromptStructure:
+def create_local_exploration_prompt(query_text: str, memory_context: str, local_graph_data: Optional[str] = None, last_llm_response: Optional[str] = None, last_stage_name: str = "Initial", next_step_tools: Optional[List] = None, local_exploration_results: Optional[List] = None, include_tools_text: bool = True) -> PromptStructure:
     """Create prompt for local graph exploration."""
     
     tools_text = ""
-    if next_step_tools:
+    if next_step_tools and include_tools_text:
         tools_text = "\n".join([f"\t\t- TOOL {tool['function']['name']}: {tool['function']['description']}" for tool in next_step_tools])
 
     # SHORTENED SYSTEM PROMPT
@@ -121,12 +121,17 @@ Base your choice on the data found and the query. Your response must end with th
         assistant=assistant_prompt
     )
 
-def create_local_evaluation_prompt(query_text: str, attempt_history: Optional['AttemptHistory'], memory_context: str, local_graph_data: Optional[str] = None, last_llm_response: Optional[str] = None, next_step_tools: Optional[List] = None, last_stage_name: str = "Unknown", local_exploration_results: Optional[List] = None, strategy: Optional[str] = "") -> PromptStructure:
+def create_local_evaluation_prompt(query_text: str, attempt_history: Optional['AttemptHistory'], memory_context: str, local_graph_data: Optional[str] = None, last_llm_response: Optional[str] = None, next_step_tools: Optional[List] = None, last_stage_name: str = "Unknown", local_exploration_results: Optional[List] = None, strategy: Optional[str] = "", include_tools_text: bool = True) -> PromptStructure:
     """Create prompt for local data evaluation with optional graph data and strategy."""
     
     tools_text = ""
-    if next_step_tools:
+    if next_step_tools and include_tools_text:
         tools_text = "\n".join([f"\t\t- TOOL {tool['function']['name']}: {tool['function']['description']}" for tool in next_step_tools])
+
+    # ... (rest of function body handled by unchanged parts if possible, but replace needs context)
+    # Since replace_file_content replaces blocks, I'll do this function by function for safety if they are far apart, or I can use multi_replace.
+    # Let's use multi_replace for efficiency across the file.
+
 
     # SYSTEM PROMPT with separated instructions and strategy adherence
     system_prompt = (
@@ -229,17 +234,24 @@ Give clear instructions for the next stage. You may suggest using multiple tools
         assistant=assistant_data
     )
 
-def create_remote_exploration_prompt(query_text: str, memory_context: str, local_graph_data: Optional[str] = None, last_llm_response: Optional[str] = None, next_step_tools: Optional[List] = None, last_stage_name: str = "Unknown") -> PromptStructure:
+def create_remote_exploration_prompt(query_text: str, memory_context: str, local_graph_data: Optional[str] = None, last_llm_response: Optional[str] = None, next_step_tools: Optional[List] = None, last_stage_name: str = "Unknown", remote_exploration_results: Optional[List] = None, include_tools_text: bool = True) -> PromptStructure:
     """Create prompt for remote graph exploration."""
     
     tools_text = ""
-    if next_step_tools:
+    if next_step_tools and include_tools_text:
         tools_text = "\n".join([f"\t\t- TOOL {tool['function']['name']}: {tool['function']['description']}" for tool in next_step_tools])
 
     # SHORTENED SYSTEM PROMPT
     system_prompt = (
         """
-The local graph is insufficient. Use remote tools to gather relevant data that fills gaps in the local graph. Avoid redundancy. Focus on entities/relationships related to the query.
+The local graph is insufficient. Use remote tools to gather relevant data that fills gaps in the local graph. 
+
+CRITICAL: AVOID REDUNDANCY. 
+- Do NOT call a tool with the same arguments if it was already called successfully (check RECENTLY EXECUTED TOOLS).
+- If a search for "X" returned enough results, do NOT search for "X" again.
+- If you fetched a node, do not fetch it again.
+
+Focus on entities/relationships related to the query.
 
 EXPLORATION STRATEGIES:
 - Search for specific entities and their properties
@@ -260,6 +272,17 @@ Your response must end with the action name (the choice token) on its own line. 
     else:
         graph_data_text = "\n\nCurrent local graph data is empty."
     
+    # HISTORY AND ANTI-REDUNDANCY INSTRUCTION
+    # Extract recent tool usage from memory for explicit history
+    import re
+    tool_usage_pattern = r"Tool (\w+) executed with arguments ({.*?})"
+    recent_tool_usage = re.findall(tool_usage_pattern, memory_context)
+    history_text = ""
+    if recent_tool_usage:
+        history_text = "\n\nRECENTLY EXECUTED TOOLS (DO NOT REPEAT THESE WITH SAME ARGUMENTS):\n"
+        for i, (tool, args) in enumerate(recent_tool_usage[-10:]): # Show last 10
+            history_text += f"- {tool}: {args}\n"
+
     assistant_prompt = f"""
     PREVIOUS THOUGHT FROM THE {last_stage_name} STAGE:
     <thoughts>
@@ -271,9 +294,17 @@ Your response must end with the action name (the choice token) on its own line. 
     {memory_context}
     </memory>
 
+    {history_text}
     
     {graph_data_text}
     
+    {f'''
+    RECENT REMOTE EXPLORATION RESULTS:
+    ##############
+    {format_tool_results_for_prompt(remote_exploration_results) if remote_exploration_results else "No recent remote exploration results available."}
+    ##############
+    '''}
+
 """
     
     return PromptStructure(
@@ -282,11 +313,11 @@ Your response must end with the action name (the choice token) on its own line. 
         assistant=assistant_prompt
     )
 
-def create_remote_evaluation_prompt(query_text: str, memory_context: str, remote_data: list, local_graph_data: Optional[str] = None, last_llm_response: Optional[str] = None, next_step_tools: Optional[List] = None, last_stage_name: str = "Unknown", strategy: Optional[str] = "") -> PromptStructure:
+def create_remote_evaluation_prompt(query_text: str, memory_context: str, remote_data: list, local_graph_data: Optional[str] = None, last_llm_response: Optional[str] = None, next_step_tools: Optional[List] = None, last_stage_name: str = "Unknown", strategy: Optional[str] = "", include_tools_text: bool = True) -> PromptStructure:
     """Create prompt for remote data evaluation with optional strategy."""
     
     tools_text = ""
-    if next_step_tools:
+    if next_step_tools and include_tools_text:
         tools_text = "\n".join([f"\t\t- TOOL {tool['function']['name']}: {tool['function']['description']}" for tool in next_step_tools])
 
     # SYSTEM PROMPT with separated instructions and strategy adherence
@@ -295,9 +326,9 @@ def create_remote_evaluation_prompt(query_text: str, memory_context: str, remote
 Evaluate if remote data is relevant for building a knowledge graph for the query. Data is relevant if it contains related entities/relationships. Compare with local graph.
 
 NEXT STEPS:
-- "LOCAL_GRAPH_UPDATE" (add to graph) - Use available tools like fetch_node, fetch_relationship_from_node, or fetch_relationship_to_node
-- "EVAL_LOCAL_DATA" (discard)
-- "REMOTE_GRAPH_EXPLORATION" (need more data, correct tool usage) - Consider reverse relationship patterns
+- "LOCAL_GRAPH_UPDATE" (add to graph) - MANDATORY: if you found relevant entities or relationships in the remote data that are NOT in the local graph. You MUST add them before proceeding.
+- "EVAL_LOCAL_DATA" (discard or proceed to answer) - Use this ONLY if the remote data is irrelevant/redundant or if the local graph ALREADY contains the answer.
+- "REMOTE_GRAPH_EXPLORATION" (need more discovery) - Use this if you need to perform broad searches or find new entities that are not yet identified.
 
 Your response must end with the action name (the choice token) on its own line.
 """
@@ -362,11 +393,11 @@ Give clear instructions for the next stage. You may suggest using multiple tools
         assistant=assistant_prompt
     )
 
-def create_graph_update_prompt(query_text: str, memory_context: str, remote_data: Optional[List], local_graph_data: Optional[str] = None, last_llm_response: Optional[str] = None, next_step_tools: Optional[List] = None, last_stage_name: str = "Unknown") -> PromptStructure:
+def create_graph_update_prompt(query_text: str, memory_context: str, remote_data: Optional[List], local_graph_data: Optional[str] = None, last_llm_response: Optional[str] = None, next_step_tools: Optional[List] = None, last_stage_name: str = "Unknown", include_tools_text: bool = True) -> PromptStructure:
     """Create prompt for graph update."""
     
     tools_text = ""
-    if next_step_tools:
+    if next_step_tools and include_tools_text:
         tools_text = "\n".join([f"\t\t- TOOL {tool['function']['name']}: {tool['function']['description']}" for tool in next_step_tools])
 
     # SHORTENED SYSTEM PROMPT

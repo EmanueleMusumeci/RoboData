@@ -41,17 +41,27 @@ class Tool(ABC):
         """Format the result into a readable, concise string."""
         pass
     
-    def to_openai_format(self) -> Dict[str, Any]:
+    def to_openai_format(self, concise: bool = False) -> Dict[str, Any]:
         """Convert tool definition to OpenAI function calling format."""
         definition = self.get_definition()
+        
+        description = definition.description
+        if concise and description:
+            # Use only the first sentence or first 100 characters for concise mode
+            description = description.split('.')[0] + "."
         
         properties: Dict[str, Any] = {}
         required = []
         
         for param in definition.parameters:
+            param_description = param.description
+            if concise and param_description:
+                # Concise parameter descriptions too
+                param_description = param_description.split('.')[0] + "."
+                
             param_schema: Dict[str, Any] = {
                 "type": param.type,
-                "description": param.description
+                "description": param_description
             }
             
             # Handle array types with items schema
@@ -71,7 +81,7 @@ class Tool(ABC):
             "type": "function",
             "function": {
                 "name": definition.name,
-                "description": definition.description,
+                "description": description,
                 "parameters": {
                     "type": "object",
                     "properties": properties,
@@ -135,9 +145,9 @@ class Toolbox:
         """Get all tool definitions."""
         return list(self.registry.tool_definitions.values())
 
-    def get_openai_tools(self) -> List[Dict]:
+    def get_openai_tools(self, concise: bool = False) -> List[Dict]:
         """Get all tools in OpenAI function calling format."""
-        return [tool.to_openai_format() for tool in self.registry.tools.values()]
+        return [tool.to_openai_format(concise=concise) for tool in self.registry.tools.values()]
 
     async def execute_tool(self, name: str, **kwargs) -> Any:
         """Execute a tool by name with given parameters."""
